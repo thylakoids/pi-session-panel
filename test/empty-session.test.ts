@@ -22,6 +22,11 @@ test("empty cleanup preserves messages, summaries, unknown entries and damaged J
     assert.equal(discardEmptySession(file), false, entry.type);
     assert.equal(existsSync(file), true);
   }
+  for (const damaged of ["", "  \n", '{"type":"custom","data":"kept"}', '{"type":"session"}', header + "\n" + header]) {
+    writeFileSync(file, damaged);
+    assert.equal(discardEmptySession(file), false, "missing or duplicated session header");
+    assert.equal(existsSync(file), true);
+  }
   writeFileSync(file, header + '\n{"type":"message"');
   assert.equal(discardEmptySession(file), false);
   writeFileSync(file, header + '\n{"type":"model_change","modelId":"test"}\n');

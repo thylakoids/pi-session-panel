@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import extension from "../extension/index.ts";
 import { scanClosed } from "../extension/closed.ts";
+import { writeRecord, registryDir } from "../extension/registry.ts";
 import { readClosedCache, writeClosedCache } from "../extension/closed-cache.ts";
 
 const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text };
@@ -61,7 +62,7 @@ async function harness(t: TestContext, named = true) {
   });
   const screen = () => component.render(110).join("\n");
   screen(); await captured.promise;
-  return { file, screen, release: release.resolve, input: (data: string) => component.handleInput(data),
+  return { dir, file, screen, release: release.resolve, input: (data: string) => component.handleInput(data),
     async scanFinished() { await until(() => Boolean(readClosedCache(cache)?.savedAt)); },
     cache: () => readClosedCache(cache),
   };
@@ -90,6 +91,27 @@ test("deletion during a background scan cannot resurrect the cached row", async 
   assert.match(h.screen(), /0 live · 0 closed/);
   assert.equal(h.cache()!.rows.length, 0);
   assert.doesNotMatch(h.screen(), /Stale title/);
+});
+
+test("a closed file replaced after the first x is never deleted or renamed", async t => {
+  const h = await harness(t);
+  h.input("x"); await tick();
+  writeFileSync(h.file, JSON.stringify({ type: "session", version: 3, id: "replacement", cwd: h.dir }) + "\n");
+  h.input("x"); await tick();
+  assert.ok(existsSync(h.file));
+  assert.match(h.screen(), /changed/i);
+  h.input("r"); h.input("\x15"); h.input("New title"); h.input("\r"); await tick();
+  assert.equal(SessionManager.open(h.file).getSessionName(), undefined);
+  assert.match(h.screen(), /changed/i);
+});
+
+test("deletion rechecks the registry even before the next panel poll", async t => {
+  const h = await harness(t);
+  h.input("x"); await tick();
+  writeRecord(registryDir(h.dir), { pid: process.pid, sessionFile: h.file, cwd: h.dir, state: "working", updatedAt: Date.now() });
+  h.input("x"); await tick();
+  assert.ok(existsSync(h.file));
+  assert.match(h.screen(), /running/i);
 });
 
 test("repeated renames of an initially unnamed session replace only the title in search", async t => {

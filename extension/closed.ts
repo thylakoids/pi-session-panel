@@ -1,6 +1,6 @@
 /** Incremental history index; session parsing stays with Pi. See docs/adr/0011. */
 import { readdir, stat } from "node:fs/promises";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import type { CachedClosedRow } from "./closed-cache.ts";
@@ -25,11 +25,45 @@ export function isSubagentSession(file: string): boolean {
   return Boolean(file) && SUBAGENT_SIDECARS.some(suffix => existsSync(file + suffix));
 }
 
+/** Bound reads for labels and identity checks, even on very long sessions. */
+export function readSessionHead(sessionFile: string): string | undefined {
+  try {
+    const fd = openSync(sessionFile, "r");
+    try {
+      const buffer = Buffer.allocUnsafe(256 * 1024);
+      const read = readSync(fd, buffer, 0, buffer.length, 0);
+      return buffer.toString("utf8", 0, read);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+export function sessionFileId(file: string): string | undefined {
+  const head = readSessionHead(file);
+  if (!head) return undefined;
+  try {
+    const header = JSON.parse(head.split("\n", 1)[0]!);
+    if (header?.type === "session" && typeof header.id === "string") return header.id;
+  } catch { /* A missing or malformed header cannot identify a session. */ }
+  return undefined;
+}
+
 /** Only discard positively identified metadata-only sessions; malformed/unknown data is retained. */
 export function isEmptySession(file: string): boolean {
   try {
-    const entries = readFileSync(file, "utf8").split("\n").filter(line => line.trim()).map(line => JSON.parse(line));
-    return entries.every(entry => entry && ["session", "model_change", "thinking_level_change", "session_info", "custom"].includes(entry.type));
+    let header = false;
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      const entry = JSON.parse(line);
+      if (!header) {
+        if (entry?.type !== "session" || typeof entry.id !== "string" || !entry.id) return false;
+        header = true;
+      } else if (!["model_change", "thinking_level_change", "session_info", "custom"].includes(entry?.type)) return false;
+    }
+    return header;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT";
   }

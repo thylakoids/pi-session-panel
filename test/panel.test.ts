@@ -996,13 +996,28 @@ test("moving selection cancels deletion and the next row needs two presses", asy
   assert.deepEqual(calls, ["remove"]);
 });
 
+test("a rename draft cannot transfer to a different session at the same path", async () => {
+  const target = row({ state: "closed", key: "a", sessionFile: "/tmp/a", sessionId: "original" });
+  const { instance, calls } = panel(() => [target]);
+  instance.render(theme, 100, 20);
+  await instance.handleInput("r");
+  await instance.handleInput("X");
+  target.sessionId = "replacement";
+  await instance.handleInput("\r");
+  assert.deepEqual(calls, []);
+  assert.equal(instance.isEditingText(), false);
+});
+
 test("a changed or missing confirmation target cannot be deleted", async () => {
-  for (const change of ["missing", "live", "file"]) {
-    let rows = [row({ key: "a", state: "closed", sessionFile: "/tmp/a" })];
+  for (const change of ["missing", "live", "file", "identity"]) {
+    let rows = [row({ key: "a", state: "closed", sessionFile: "/tmp/a", sessionId: "original" })];
     const { instance, calls } = panel(() => rows);
     instance.render(theme, 100, 20);
     await instance.handleInput("x");
-    rows = change === "missing" ? [] : [row({ key: "a", state: change === "live" ? "idle" : "closed", sessionFile: "/tmp/b" })];
+    if (change === "missing") rows = [];
+    else if (change === "live") rows[0]!.state = "idle";
+    else if (change === "file") rows[0]!.sessionFile = "/tmp/b";
+    else rows[0]!.sessionId = "replacement";
     await instance.handleInput("x");
     assert.deepEqual(calls, [], change);
   }

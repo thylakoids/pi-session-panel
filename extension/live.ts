@@ -1,5 +1,6 @@
 /** Registry records projected into live session rows. */
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
+import { readSessionHead } from "./closed.ts";
 import type { RegistryRecord } from "./registry.ts";
 import { sameRows, type SessionRow } from "./types.ts";
 
@@ -24,19 +25,8 @@ function cachedFirstUserMessage(sessionFile: string): string | undefined {
 
 /** First user message in a session file, collapsed. */
 function firstUserMessage(sessionFile: string): string | undefined {
-  let head: string;
-  try {
-    const fd = openSync(sessionFile, "r");
-    try {
-      const buffer = Buffer.allocUnsafe(256 * 1024);
-      const read = readSync(fd, buffer, 0, buffer.length, 0);
-      head = buffer.toString("utf8", 0, read);
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return undefined;
-  }
+  const head = readSessionHead(sessionFile);
+  if (!head) return undefined;
   for (const line of head.split("\n")) {
     if (!/"role"\s*:\s*"user"/.test(line)) continue;
     try {

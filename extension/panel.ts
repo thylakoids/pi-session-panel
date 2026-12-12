@@ -121,17 +121,13 @@ function bindingMatches(data: string, key: PanelKey): boolean {
     matchesKey(data, keyId);
 }
 
-interface Confirmation {
-  row: SessionRow;
-}
-
 export class SessionsPanel {
   private readonly options: PanelOptions;
   private selected: string | null = null;
   private query = "";
   private searchInput = createInput();
   private searching = false;
-  private confirmation: Confirmation | null = null;
+  private confirmation: SessionRow | null = null;
   /** The rename draft and its caret, which the arrows move like any text field. */
   private rename: { row: SessionRow; input: Input; generation?: AbortController } | null = null;
   private help = false;
@@ -227,16 +223,8 @@ export class SessionsPanel {
     await this.attempt(async () => {
       if (row.state === "working") await this.options.actions.interrupt(row);
       else if (row.state === "idle") await this.options.actions.exit(row);
-      else this.confirmation = { row };
+      else this.confirmation = row;
     });
-  }
-
-  private async confirm(choice: boolean): Promise<void> {
-    const pending = this.confirmation;
-    this.confirmation = null;
-    if (pending && choice) await this.attempt(() => this.options.actions.remove(pending.row));
-    this.refreshRows();
-    this.clampSelection();
   }
 
   /** One registry drives dispatch, help and mode-specific footer hints. */
@@ -428,19 +416,18 @@ export class SessionsPanel {
     if (editing && !this.rename) return;
     if (this.confirmation) {
       if (isKeyRepeat(data)) return;
-      const target = this.confirmation.row;
-      const current = this.selectedRow();
-      const valid = current?.key === target.key && current.state === "closed" && current.sessionFile === target.sessionFile;
-      if (bindingMatches(data, "x")) {
-        if (valid) {
-          this.busy = "delete";
-          try { await this.confirm(true); }
-          finally { this.busy = null; this.revision++; }
-        } else { this.confirmation = null; this.revision++; }
-        return;
-      }
+      const target = this.confirmation;
       this.confirmation = null;
       this.revision++;
+      if (bindingMatches(data, "x")) {
+        const current = this.selectedRow();
+        if (current?.key !== target.key || current.state !== "closed" || current.sessionFile !== target.sessionFile ||
+            current.sessionId !== target.sessionId) return;
+        this.busy = "delete";
+        try { await this.attempt(() => this.options.actions.remove(current)); }
+        finally { this.busy = null; this.refreshRows(); this.clampSelection(); this.revision++; }
+        return;
+      }
       if (matchesKey(data, "escape")) return;
     }
     if ((this.rename || this.searching) && (this.pasting || data.includes("\x1b[200~"))) {
@@ -496,8 +483,11 @@ export class SessionsPanel {
     const rank = (row: SessionRow) => ranks.get(row.key)?.state === row.state ? ranks.get(row.key)!.rank : Infinity;
     this.orderedRows = [...this.sourceRows].sort((a, b) => SECTIONS.indexOf(a.state) - SECTIONS.indexOf(b.state) || (a.state === "closed" ? 0 : rank(a) - rank(b)));
     if (this.rename) {
-      const target = this.sourceRows.find(row => this.rename!.row.sessionFile
-        ? row.sessionFile === this.rename!.row.sessionFile : row.key === this.rename!.row.key);
+      const editing = this.rename.row;
+      const target = this.sourceRows.find(row => {
+        if (editing.sessionId && row.sessionId && editing.sessionId !== row.sessionId) return false;
+        return editing.sessionFile ? row.sessionFile === editing.sessionFile : row.key === editing.key;
+      });
       if (target) { this.rename.row = target; this.selected = target.key; }
       else { this.rename.generation?.abort(); this.rename = null; this.error = "This session is no longer in the list."; }
     }

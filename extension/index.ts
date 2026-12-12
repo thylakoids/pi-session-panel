@@ -1,12 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { rm } from "node:fs/promises";
+import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { createGestureEditor } from "./editor.ts";
 import { SessionsPanel } from "./panel.ts";
-import { discardEmptySession, closedScanDir, insertClosed, scanClosed, type ClosedIndex } from "./closed.ts";
+import { discardEmptySession, closedScanDir, insertClosed, scanClosed, sessionFileId, type ClosedIndex } from "./closed.ts";
 import { readClosedCache, writeClosedCache, type CachedClosedRow } from "./closed-cache.ts";
 import { configPath, readConfig, writeConfigExample } from "./config.ts";
 import { createNamer, generateSessionTitle } from "./naming.ts";
@@ -200,7 +200,10 @@ export default function (pi: ExtensionAPI) {
               exit,
               remove: removeSession,
               rename,
-              generateName: (row, signal) => generateSessionTitle(context, row.sessionFile, readConfig(agentDir).titleModel, signal),
+              generateName: (row, signal) => {
+                if (row.state === "closed") checkClosed(row);
+                return generateSessionTitle(context, row.sessionFile, readConfig(agentDir).titleModel, signal);
+              },
               rescan: () => runScan(context),
             },
           });
@@ -254,10 +257,21 @@ export default function (pi: ExtensionAPI) {
 
   const RESTORE_SESSION = "pi-sessions";
 
+  // A cached path can be reused, or reopened between the last poll and a keypress.
+  const checkClosed = (row: SessionRow) => {
+    if (!row.sessionFile || !row.sessionId || sessionFileId(row.sessionFile) !== row.sessionId) {
+      throw new Error("Session file changed or disappeared. Refresh with R.");
+    }
+    if (readRegistry(registry).live.some(record => record.sessionFile === row.sessionFile)) {
+      throw new Error("Session is running again. Refresh with R.");
+    }
+  };
+
   // Restores get a separate tmux session; never replace the current Pi session.
   const restore = (row: SessionRow) => {
     if (!row.sessionFile) throw new Error("This session has no file to reopen.");
     if (!process.env.TMUX) throw new Error("Reopening needs tmux.");
+    checkClosed(row);
 
     const name = row.name.replace(/[^\p{L}\p{N} ._\-/]/gu, "").trim().slice(0, 40) || "session";
     const command = [process.execPath, process.argv[1]!, "--session", row.sessionFile];
@@ -299,6 +313,7 @@ export default function (pi: ExtensionAPI) {
       const closed: SessionRow = {
         ...row, current: false,
         state: "closed",
+        sessionId: row.sessionFile ? sessionFileId(row.sessionFile) : undefined,
         key: `closed:${row.sessionFile ?? row.key}`,
         updatedAt: Date.now(),
         workingSince: undefined,
@@ -311,16 +326,18 @@ export default function (pi: ExtensionAPI) {
     rowsSource.refresh();
   };
 
-  const removeSession = async (row: SessionRow) => {
+  const removeSession = (row: SessionRow) => {
     if (!row.sessionFile) throw new Error("This session has no file to delete.");
     if (row.state !== "closed") throw new Error("Only a closed session can be deleted.");
-    await rm(row.sessionFile, { force: true });
+    checkClosed(row);
+    unlinkSync(row.sessionFile);
     editClosed(row.key, null);
     rowsSource.refresh();
   };
 
-  const rename = async (row: SessionRow, next: string) => {
+  const rename = (row: SessionRow, next: string) => {
     if (!row.sessionFile) throw new Error("This session has no file to name.");
+    if (row.state === "closed") checkClosed(row);
     if (row.sessionFile === self.sessionFile) pi.setSessionName(next);
     else SessionManager.open(row.sessionFile).appendSessionInfo(next);
     const key = "closed:" + row.sessionFile;
