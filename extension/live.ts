@@ -54,7 +54,7 @@ export function rowFromRecord(record: RegistryRecord, host?: Pick<RegistryRecord
     processIdentity: record.processIdentity,
     exitControl: record.exitControl && { ...record.exitControl },
     state: record.state,
-    sideOnly: record.sideOnly,
+    background: record.background,
     current: Boolean(host && (record.pid === host.pid || (host.sessionFile && record.sessionFile === host.sessionFile))),
     name: named || fromFile || "(new session)",
     cwd: record.cwd,

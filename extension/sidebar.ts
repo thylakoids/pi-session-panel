@@ -1,5 +1,6 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, HStack, type Component, type OverlayHandle, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { PaneSelection } from "./selection.ts";
 
 export const MIN_SPLIT = 86;
 type Edge = "left" | "right";
@@ -45,6 +46,8 @@ export class WorkspaceLayout {
   private recent: Edge = "left";
   private release?: () => void;
   private dragging?: Edge;
+  private selection?: { range: PaneSelection; right: boolean };
+  private copyError = () => {};
   private holding = false;
   private snapshot?: OverlayHandle;
 
@@ -90,6 +93,7 @@ export class WorkspaceLayout {
   private remove(edge: Edge) {
     const slot = this.slots[edge];
     if (!slot) return;
+    this.cancelSelection();
     const tui = this.screen!;
     if (edge === "left" && this.holding && this.width(edge) && slot.frame.length && tui.showOverlay) {
       const width = this.width(edge);
@@ -116,6 +120,7 @@ export class WorkspaceLayout {
         const close = () => { if (this.active === edge) this.chat(); done(); };
         const pane = build(tui, theme, close);
         slot = this.slots[edge] = { pane, frame: [] };
+        this.copyError = () => context.ui.notify("Copy failed", "warning");
         if (!this.screen) this.attach(tui);
         let focused = false;
         return {
@@ -128,11 +133,7 @@ export class WorkspaceLayout {
           },
           invalidate: () => pane.invalidate(),
           render: (width: number) => slot!.frame = this.width(edge) ? pane.render(theme, width, this.height) : [],
-          handleMouse: (event: TuiMouseEvent) => {
-            if (event.type === "press" && event.button !== "left") return;
-            this.mouse(event);
-            return { handled: true, capture: Boolean(this.dragging) };
-          },
+          handleMouse: this.fullscreenMouse,
           handleInput: (data: string) => {
             const pending = pane.handleInput(data);
             this.redraw();
@@ -151,11 +152,40 @@ export class WorkspaceLayout {
     } finally { dispose(); }
   }
 
+  private cancelSelection() {
+    this.selection?.range.cancel();
+    this.selection = undefined;
+  }
+
+  private fullscreenMouse = (event: TuiMouseEvent) => {
+    if (event.type === "press" && event.button !== "left") return;
+    // Leave Main clicks (including links and editor positioning) to Pi. Take
+    // capture on the first drag, even if it has already crossed into an overlay.
+    if (this.mouse(event)) return { handled: true, capture: Boolean(this.dragging || this.selection) };
+  };
+
   private mouse(event: Mouse) {
     const columns = this.screen!.terminal.columns;
     const { left, right } = this.widths(columns);
     const x = event.screenX;
-    if (event.type === "release") { this.dragging = undefined; return; }
+    if (event.type === "press" || event.type === "wheel") this.cancelSelection();
+    if (event.type === "press") this.dragging = undefined;
+    if (event.type === "drag" && this.selection) {
+      this.selection.range.drag(event);
+      return true;
+    }
+    if (event.type === "release") {
+      this.dragging = undefined;
+      const selection = this.selection;
+      this.selection = undefined;
+      if (!selection) return;
+      const click = selection.range.release(event, this.copyError);
+      if (click && selection.right) {
+        this.focus("right");
+        this.pointer("right", click.screenX - (columns - right), click.y);
+      }
+      return selection.right || !click;
+    }
     if (event.type === "drag" && this.dragging && columns >= MIN_SPLIT) {
       const edge = this.dragging;
       const both = left > 0 && right > 0;
@@ -172,16 +202,31 @@ export class WorkspaceLayout {
     }
     if (event.type !== "press" && event.type !== "wheel") return;
     const edge = x < left ? "left" : x >= columns - right ? "right" : undefined;
-    if (!edge) { if (event.type === "press") this.chat(); return; }
+    if (!edge) {
+      if (event.type === "press") {
+        this.chat();
+        this.selection = { range: new PaneSelection(this.screen!, left, columns - left - right, event), right: false };
+      }
+      return;
+    }
     const local = edge === "left" ? x : x - (columns - right);
     if (event.type === "press") {
       if (columns >= MIN_SPLIT && (edge === "left" ? local >= left - 2 : local < 2)) {
         this.dragging = edge;
-        return;
+        return true;
+      }
+      if (edge === "right") {
+        this.selection = { range: new PaneSelection(this.screen!, columns - right + 2, right - 2, event), right: true };
+        return true;
       }
       this.focus(edge);
     }
-    const pending = this.slots[edge]?.pane.pointer(local, event.y, event.wheelDelta);
+    this.pointer(edge, local, event.y, event.wheelDelta);
+    return true;
+  }
+
+  private pointer(edge: Edge, local: number, y: number, wheel?: number) {
+    const pending = this.slots[edge]?.pane.pointer(local, y, wheel);
     if (pending) void pending.finally(this.redraw);
     this.redraw();
   }
@@ -195,13 +240,19 @@ export class WorkspaceLayout {
     const spacer = (edge: Edge) => ({
       render: (w: number) => [" ".repeat(w < MIN_SPLIT ? 0 : this.widths(w)[edge])], invalidate() {},
     });
-    const split = new HStack([{ component: spacer("left"), shrink: 0 },
+    const split: Component = new HStack([{ component: spacer("left"), shrink: 0 },
       { component: layoutRoot ?? chat, basis: 0, grow: 1 }, { component: spacer("right"), shrink: 0 }]);
-    split.handleMouse = event => { if (event.type === "press" && event.button === "left") this.chat(); return undefined; };
+    split.handleMouse = this.fullscreenMouse;
     if (layoutRoot && tui.setLayoutRoot) tui.setLayoutRoot(split);
     else children?.splice(0, children.length, split);
-    const off = !layoutRoot && tui.addInputListener && tui.terminal.write ? regularMouse(tui, e => this.mouse(e)) : undefined;
+    const off = !layoutRoot && typeof tui.addInputListener === "function" && typeof tui.terminal.write === "function"
+      ? regularMouse(tui, e => this.mouse(e)) : undefined;
+    const offBlur = tui.addInputListener?.(data => {
+      if (data === "\x1b[O") { this.cancelSelection(); this.dragging = undefined; }
+      return undefined;
+    });
     this.release = () => {
+      offBlur?.();
       off?.();
       if (layoutRoot && tui.layoutRoot === split) tui.setLayoutRoot!(layoutRoot);
       else if (children?.[0] === split) children.splice(0, 1, ...chat.children);

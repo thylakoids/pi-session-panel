@@ -90,13 +90,12 @@ export async function presentWorkspace(source: string, client: string, record: R
 }
 
 /** A timed-out launch may be waiting for project trust. Do not start another copy. */
-export function hasWorkers(source: string, file: string, run: RunTmux): boolean {
-  const panes = run(["list-panes", "-a", "-F", "#{@pi_subagent}|#{@pi_panel_pending}|#{session_id}|#{pane_dead}"])
+export function checkPendingLaunch(file: string, run: RunTmux): void {
+  const panes = run(["list-panes", "-a", "-F", "#{@pi_panel_pending}|#{session_id}|#{pane_dead}"])
     .split("\n").map(line => line.split("|"));
   const key = fileKey(file);
-  const pending = panes.find(([, opening, , dead]) => opening === key && dead === "0");
-  if (pending) throw new Error("Already starting in tmux session " + pending[2] + ".");
-  return panes.some(([tree]) => tree === source);
+  const pending = panes.find(([opening, , dead]) => opening === key && dead === "0");
+  if (pending) throw new Error("Already starting in tmux session " + pending[1] + ".");
 }
 
 /** Normal quit returns only the client still looking at the managed root. */

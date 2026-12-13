@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createExitControl, requestPresent } from "../extension/exit-control.ts";
-import { hasWorkers, parallelWorkspace, returnToSource, withResumeLock } from "../extension/workspace.ts";
+import { checkPendingLaunch, parallelWorkspace, returnToSource, withResumeLock } from "../extension/workspace.ts";
 import { currentClient, focusTmuxPane } from "../extension/tmux-focus.ts";
 
 function fixture(t: TestContext) {
@@ -53,10 +53,9 @@ test("multiple clients, occupied destinations and detached quit cannot redirect 
   }), /exactly one/);
 });
 
-test("a dead launch never switches client or kills anything; worker trees span windows", async t => {
+test("a dead launch never switches client or kills anything", async t => {
   const { dir, file } = fixture(t);
-  assert.equal(hasWorkers("%1", file, () => "||$0|0\n%1||$0|0"), true);
-  assert.equal(hasWorkers("%2", file, () => "||$0|0\n%1||$0|0"), false);
+  assert.doesNotThrow(() => checkPendingLaunch(file, () => "|$0|0"));
   const commands: string[] = [];
   await assert.rejects(parallelWorkspace({ source: "%1", registry: dir, agentDir: dir,
     signal: new AbortController().signal, view: { filter: 0, start: 0 },

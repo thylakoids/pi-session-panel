@@ -1,6 +1,6 @@
 # Pi Workspace：主会话、Side 和子代理的统一设计
 
-状态：P0 技术验证已完成；共享布局与内存 Side 已接入本地插件，Agents / workflow 仍为迁移设计。基线：Pi CLI 1.10.0，Node 22.21.1，tmux 3.8，macOS。现有两个仓库仍独立。
+状态：共享布局、Side、Agents 已接入正式扩展。下文保留初期设计和验证记录，当前操作以 README 为准。基线：Pi CLI 1.10.0，Node 22.21.1，tmux 3.8，macOS。现有两个仓库仍独立。
 
 ## 1. 产品边界
 
@@ -48,20 +48,9 @@ pi-session-panel (主进程)                   pi-interactive-subagents (同一�
 
 ### 最小接口与归属
 
-~~~ts
-// 设计草案，不是 SDK 类型。UI 只读快照，所有写操作回到执行包。
-type Target = { parentSessionId: string; childSessionId: string; launchId: string };
-interface AgentFeed {
-  snapshot(): { revision: number; rows: AgentSummary[]; pending: number };
-  subscribe(listener: (event: AgentUpdate) => void): () => void;
-  history(target: Target, before?: string): Promise<Page>;
-  send(target: Target, text: string, mode: 'steer' | 'followUp' | 'resume'): Promise<Ack>;
-  interrupt(target: Target): Promise<Ack>;
-  respond(target: Target, requestId: string, answer: Answer): Promise<Ack>;
-}
-~~~
+正式 v1 类型：[extension/agents.ts](../../extension/agents.ts)。一次工作空间订阅，事件只通知快照失效。UI 同步更新忙状态，合并高频重绘；只拉取选中任务的可见消息，丢弃过期返回，终态历史不随其他 worker 的流式变化反复读盘。权限请求另带 requestId，确认默认拒绝。
 
-名称只作显示和用户寻址，childSessionId 跨续跑稳定，launchId 每次启动更换。按钮、异步回包和终止请求在执行时再次核对三元组；嵌套任务附加直接父节点，根工作空间按所属树展示。更新含递增序号，先订阅再取快照，忽略旧事件，缺口重新获取。仅活动详情订阅原文，其他任务只保留摘要、当前流式片段或有界尾部。终态历史从原有会话读取，避免每帧扫描文件或把所有全文放入主上下文。只展示用户可见回答与允许展示的工具信息，不显示隐藏推理、凭据或原始协议。
+名称用于展示、选择和保留草稿。写操作只传观察到的 launchId，执行层在当前主会话的 registry 内核验会话文件、childSessionId 与 launchId。续跑更换 launchId，子任务的结果与问题经直接父级传递，不在主列表平铺整棵树。
 
 ## 4. Side 的安全分叉
 
@@ -101,7 +90,7 @@ Starting → Running ⇄ Waiting(parent | user | children)
 
 ## 6. 最重要的跨插件约束
 
-现有 session-panel 的 hasWorkers() 依赖 tmux 标记，subagents 在 session_shutdown 中清理任务。改为 RPC 后直接移除 tmux 检测会导致“Main 空闲、子任务还在运行”时原地恢复并销毁工作。
+旧版 session-panel 的 hasWorkers() 依赖 tmux 标记，subagents 在 session_shutdown 中清理任务。改为 RPC 后直接移除 tmux 检测会导致“Main 空闲、子任务还在运行”时原地恢复并销毁工作。
 
 正式切换只使用一处判断：可替换 = Main 空闲且无排队、无草稿、无需要保留的 Side、无启动中/运行中/等待中/结算中的 worker 和 workflow、无待交付结果或用户问题。空白未提交 Side 可不创建。只要有要保留的状态，打开历史就沿用已有工作空间并行路径。已有目标只切客户端，不搬窗口。未运行的历史详情不阻止替换。
 
@@ -112,20 +101,20 @@ Starting → Running ⇄ Waiting(parent | user | children)
 ### 可复跑的集成探针
 
 ~~~sh
-uv run --no-project python scripts/workspace-p0/check.py fullscreen
-uv run --no-project python scripts/workspace-p0/check.py regular
+uv run --no-project python scripts/workspace/check.py fullscreen
+uv run --no-project python scripts/workspace/check.py regular
 ~~~
 
-要求 PATH 上有 Pi 1.10.0、Node 和 tmux。临时目录、独立 tmux socket、回环模拟 SSE，无外部模型调用。tmux 只作主 TUI 测试载体。当前探针直接加载正式 Sessions、Side、布局与键盘处理；两个模拟委派的真实 RPC 进程仍由测试扩展创建，经 pi.events 发送摘要到测试 widget，不代表已迁移生产 worker。
+要求 PATH 上有 Pi 1.10.0、Node 和 tmux。临时目录、独立 tmux socket、回环模拟 SSE，无外部模型调用。tmux 只作主 TUI 测试载体。请将两个仓库置于同一父目录。探针直接加载两个正式扩展，以 /subagent worker 启动两个 RPC 子进程，另验用户确认与选择、停止、恢复、角色隔离。
 
 | 检验 | 本轮观察 |
 |---|---|
 | 同时执行 | Main、Side、两名 worker 的 4 个请求同时保持，只有 1 个 pane；worker 不含父历史。 |
-| 回传 | 依次放行 B、Side、A，再放行 Main。后续 Main 请求中两个结果各 1 次，未带 Side 提问、回答或边界。不代表只产生 1 次后续调用。 |
+| 回传 | 依次放行 Side、B、A，再放行 Main。后续 Main 请求中两个结果各 1 次，未带 Side 提问、回答或边界。不代表只产生 1 次后续调用。 |
 | 布局 | 154→81→160 列，两种 TUI 均恢复主/右草稿；关闭后主编辑器可用。复用正式多行编辑器，覆盖隐藏完成、再次提问、清除重建和单独停止 Side。 |
 | 权限和身份 | Side 新 ID、无磁盘文件、无自动扩展、推理强度与 Main 一致，实际请求工具为 read 和 ls 的交集。 |
 
-### 单项隔离实验（不包含在上述两条命令中）
+### P0 阶段单项隔离实验（不包含在上述两条命令中）
 
 | 场景 | 结果 |
 |---|---|
@@ -137,7 +126,7 @@ uv run --no-project python scripts/workspace-p0/check.py regular
 | 失败路径 | 模拟 HTTP 400：assistant.stopReason=error，agent_settled.aborted=false，进程仍退出 0；旧 .exit 记录 error。显式加载现有面板的 RPC worker 会产生一条错误 registry 记录。 |
 | 现有 workflow | 旧版控制、提问、启动取消、会话生命周期和接线测试 22 项通过。未把完整 workflow 引擎接到新传输，不能视为 RPC 迁移已通过。 |
 
-### 迁移顺序与上线门槛
+### 原迁移计划与后续回归范围
 
 1. 统一布局及只读 AgentFeed。先用假事件验证键盘/鼠标/窄屏、IME、草稿与滚动；不更改工具契约。涉及 session-panel 的 sidebar.ts、editor.ts、index.ts，以及工作空间忙状态预检。
 2. 接入真实 Side。补测长历史、压缩、并行工具、取消、动态模型和缓存。使用真实 Magpie 前单独确认费用和数据范围。没有可用授权时显示错误，不能无声换用付费模型。

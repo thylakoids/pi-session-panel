@@ -318,7 +318,7 @@ export class SessionsPanel {
         }, false, "home/end/gg/G"),
         command(["return"], "open", open, 5),
         command(["r"], "rename", () => { this.rename = { row, input: createInput(row.name, "") }; }, false),
-        command(["x"], row.sideOnly ? "inspect Side" : row.state === "working" ? "interrupt" : row.state === "idle" ? "exit" : "delete", () => this.pressX(), false),
+        command(["x"], row.background ? "inspect " + row.background : row.state === "working" ? "interrupt" : row.state === "idle" ? "exit" : "delete", () => this.pressX(), false),
       ] : []),
       command(["tab", "shift+tab"], "filter", data => {
         this.selectFilter((this.filter + (matchesKey(data, "shift+tab") ? -1 : 1) + FILTERS.length) % FILTERS.length);
@@ -709,7 +709,7 @@ export class SessionsPanel {
         const isSelected = node.id === this.selected;
         const glyph = row.state === "working" ? spinnerGlyphAt(at) : row.current ? "●" : row.state === "idle" ? "○" : "·";
         const editing = this.rename?.row.key === row.key;
-        const age = (row.sideOnly ? "Side " : "") + ageOf(row, at);
+        const age = (row.background ? row.background + " " : "") + ageOf(row, at);
         const time = isSelected && this.busy === "open" ? "Opening…"
           : row.current && row.state === "working" ? "● " + age : age;
         const metaWidth = wide ? Math.min(42, Math.floor(inner * 0.42)) : inner - 4;

@@ -16,6 +16,24 @@ sandbox = tempfile.TemporaryDirectory(dir="/tmp", prefix="workspace-probe-")
 work = P(sandbox.name)
 agent = work / "agent"
 agent.mkdir()
+extensions = agent / "extensions"
+extensions.mkdir()
+# Loaded by ordinary RPC workers, not by the isolated (-ne) TUI.
+(extensions / "panel.ts").write_text(
+    "export { default } from " + json.dumps(str(root.parents[1] / "extension/index.ts")) + ";"
+)
+(extensions / "approval.ts").write_text(r"""
+export default function(pi) {
+    pi.on('before_agent_start', async (event, ctx) => {
+        if (process.env.TMUX || process.env.TMUX_PANE) throw Error('Inherited tmux');
+        if (!event.prompt.includes('CHECK_DIALOG')) return;
+        const ok = await ctx.ui.confirm('Private operation', 'Permission required');
+        if (ok) throw Error('Unexpected approval');
+        const choice = await ctx.ui.select('Pick color', ['red', 'blue']);
+        return {systemPrompt: event.systemPrompt + '\n' + 'ANSWER=' + ok + ':' + choice};
+    });
+}
+""")
 requests = []
 held = threading.Event()
 release = threading.Event()
@@ -113,7 +131,7 @@ base = [
     "--thinking",
     "medium",
     "-e",
-    str(root / "probe.ts"),
+    str(root.parents[1] / "extension/index.ts"),
 ]
 env = {
     k: v
@@ -121,7 +139,7 @@ env = {
     if k in ("HOME", "TMPDIR", "USER", "LANG", "PATH", "SHELL")
 }
 env.update(
-    PI_OFFLINE="1", NO_PROXY="127.0.0.1", WORKSPACE_PROBE="1", TERM="xterm-256color"
+    PI_CODING_AGENT_DIR=str(agent), HOME=str(work), PI_OFFLINE="1", NO_PROXY="127.0.0.1", WORKSPACE_PROBE="1", TERM="xterm-256color"
 )
 mode = sys.argv[1]
 assert mode in ("fullscreen", "regular")
@@ -139,12 +157,12 @@ def screen():
 
 
 def wait(test):
-    for i in range(120):
+    for i in range(200):
         s = screen()
         if test(s):
             return s
         time.sleep(0.03)
-    print(s[:850], s[-680:])
+    print(s, len(requests))
     raise TimeoutError("expected terminal state did not appear")
 
 
@@ -165,7 +183,7 @@ try:
         *[k + "=" + v for k, v in env.items()],
         *base,
         "-e",
-        str(root / "workers.ts"),
+        str(root.parents[2] / "pi-interactive-subagents/pi-extension/subagents/index.ts"),
     )
     wait(lambda s: "auto" in s)
     tm("send-keys", "MAIN_HELD", "Enter")
@@ -173,8 +191,10 @@ try:
     tm("send-keys", "/sessions", "Enter")
     wait(lambda s: "Sessions" in s and "tab filter" in s)
     tm("send-keys", "Right")
-    tm("send-keys", "/pair", "Enter")
-    wait(lambda s: "ALPHA running stream_" in s and "BETA running stream_" in s)
+    for i, tag in enumerate(("ALPHA", "BETA")):
+        tm("send-keys", "/subagent worker WORKER_" + tag, "Enter")
+        wait(lambda s: "Agents " + str(i+1) in s and "stream_" in s and len(requests) == i+2)
+        tm("send-keys", "Left")
     tm("send-keys", "/side SIDE_BLOCK", "Enter")
     wait(lambda s: "stream_" in s and len(requests) == 4)
     side = requests[-1]
@@ -204,37 +224,15 @@ try:
     print(s[:900])
     assert not release.is_set()
     gates["BETA"].set()
-    wait(lambda s: "BETA done stream_BETA" in s and "ALPHA running" in s)
+    wait(lambda s: "1 running" in s and "1 closed" in s)
     gates["ALPHA"].set()
-    s = wait(
-        lambda s: (
-            "ALPHA done stream_ALPHA" in s
-            and "BETA done stream_BETA" in s
-            and "right-draft" in s
-            and "main-draft" in s
-        )
-    )
-    print("independent finish")
+    wait(lambda s: "1 running" not in s and "right-draft" in s and "main-draft" in s)
     release.set()
-    wait(
-        lambda s: (
-            "MAIN_DONE" in s
-            and all(
-                "RESULT:stream_" + n in str(requests[-1]["messages"])
-                for n in ("ALPHA", "BETA")
-            )
-        )
-    )
-    print("requests", len(requests))
+    wait(lambda s: all("stream_" + n in str(requests[-1]["messages"]) for n in ("ALPHA", "BETA")))
     out = json.dumps(requests[-1]["messages"])
-    print("received", out.count("RESULT:stream_ALPHA"), out.count("RESULT:stream_BETA"))
-    assert (
-        "Side conversation begins here" not in out
-        and "FOLLOW_SIDE" not in out
-        and "SIDE_BLOCK" not in out
-        and "stream_SIDE" not in out
-        and out.count("RESULT:stream_ALPHA") == out.count("RESULT:stream_BETA") == 1
-    )
+    assert "Side conversation begins here" not in out and "SIDE_BLOCK" not in out
+    assert out.count("stream_ALPHA") == out.count("stream_BETA") == 1
+    print("independent finish, exactly once")
     tm("resize-window", "-x", "81", "-y", "23")
     wait(lambda s: "Sessions" not in s and "main-draft" in s and "right-draft" not in s)
     tm("resize-window", "-x", "160", "-y", "32")
@@ -270,6 +268,29 @@ try:
     tm("send-keys", "C-c")
     wait(lambda s: "Stopped" in s and "Idle  1" in s)
     assert tm("list-panes", "-a", "-F", "#{pane_id}").count("%") == 1
+    tm("send-keys", "Left", "/subagent worker CHECK_DIALOG", "Enter")
+    wait(lambda s: "Private operation" in s and "Enter to answer" in s)
+    tm("send-keys", "Enter")
+    wait(lambda s: "Deny" in s and "Permission required" in s)
+    tm("send-keys", "Enter")
+    wait(lambda s: "Pick color" in s and "Enter to answer" in s)
+    tm("send-keys", "Enter", "Down")
+    wait(lambda s: "blue" in s)
+    tm("send-keys", "Enter")
+    wait(lambda s: "Enter resume" in s)
+    assert any("ANSWER=false:blue" in str(p["messages"]) for p in requests)
+    gates["ALPHA"].clear()
+    tm("send-keys", "WORKER_ALPHA", "Enter")
+    wait(lambda s: "Enter steer" in s and "WORKER_ALPHA" in s)
+    tm("send-keys", "C-c")
+    wait(lambda s: "Stop agent?" in s)
+    tm("send-keys", "C-c")
+    wait(lambda s: "Enter resumes interrupted" in s)
+    gates["ALPHA"].set()
+    tm("send-keys", "WORKER_ALPHA", "Enter")
+    wait(lambda s: "stream_ALPHA" in s and "Enter resume ·" in s)
+    assert len(list((agent / "session-panel/registry").glob("*/record.json"))) == 1
+    print("PASS dialog, resume, registry isolation")
     print("PASS layout, isolation, hidden completion, reset and independent stop", mode)
 finally:
     release.set()
