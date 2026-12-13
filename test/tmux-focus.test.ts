@@ -4,13 +4,14 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { focusTmuxPane } from "../extension/tmux-focus.ts";
+import { currentClient, focusTmuxPane } from "../extension/tmux-focus.ts";
 
 test("focus reports tmux failures instead of pretending the client switched", () => {
-  assert.throws(() => focusTmuxPane("%42", args => {
+  assert.throws(() => focusTmuxPane("%1", "%42", "%1|11|test-client", args => {
+    if (args[0] === "list-clients") return "%1|11|test-client";
     if (args[0] === "switch-client") throw new Error("client unavailable");
-    return "";
-  }), /client unavailable/);
+    return args.includes("%1") ? "$1|1|0|0|0" : "$2|0|0|0|0";
+  }), /unavailable/);
 });
 
 test("a client in restored sessions can focus Working and Idle panes in other sessions", {
@@ -41,11 +42,13 @@ test("a client in restored sessions can focus Working and Idle panes in other se
   // The old implementation changed server selections but left the client here.
   run(["select-window", "-t", working]); run(["select-pane", "-t", working]);
   assert.equal(current(), "pi-sessions");
+  let source = restored;
   for (const [pane, session] of [[working, "working"], [idle, "idle"], [restored, "pi-sessions"]]) {
-    focusTmuxPane(pane, run);
+    focusTmuxPane(source, pane, currentClient(source, run), run);
+    source = pane;
     await until(() => current() === session);
     assert.equal(run(["display-message", "-p", "-t", session, "#{pane_id}"]), pane);
   }
-  focusTmuxPane(restored, run);
+  focusTmuxPane(source, restored, currentClient(source, run), run);
   assert.equal(current(), "pi-sessions", "same-session focus remains valid");
 });

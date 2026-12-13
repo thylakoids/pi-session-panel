@@ -4,9 +4,9 @@ import { formatAge, formatElapsed, shortCwd } from "./format.ts";
 import { matchSearch, parseSearch } from "./search.ts";
 
 /** Avoid grapheme segmentation for text that already fits. */
-function truncateToWidth(text: string, width: number, ellipsis = "", keepTail = false): string {
+function truncateToWidth(text: string, width: number, ellipsis = ""): string {
   if (visibleWidth(text) <= width) return text;
-  return truncateGraphemes(text, width, ellipsis, keepTail);
+  return truncateGraphemes(text, width, ellipsis);
 }
 
 export interface PanelActions {
@@ -20,7 +20,7 @@ export interface PanelActions {
   exit(row: SessionRow): void | Promise<void>;
   /** Delete the JSONL on disk. */
   remove(row: SessionRow): void | Promise<void>;
-  /** Reopen the session in a window of its own. */
+  /** Resume a closed session in this Pi instance. */
   reopen(row: SessionRow): void | Promise<void>;
   rename(row: SessionRow, next: string): void | Promise<void>;
   /** Rescan the closed section from disk. */
@@ -32,7 +32,7 @@ export interface PanelOptions {
   /** Immutable sources can skip the full comparison until this revision changes. */
   rowsVersion?(): number;
   actions: PanelActions;
-  /** Called when an action means "you left the panel". */
+  focusChat?(): void;
   close(): void;
 }
 
@@ -41,6 +41,17 @@ const HELP_GAP = 4;
 
 type Section = SessionState;
 const SECTIONS: Section[] = ["working", "idle", "closed"];
+
+const WIDE_INNER = 53; // 57 columns including margins and divider.
+const FILTERS = ["All", "Live", "Closed"] as const;
+const TITLE_COLORS = ["syntaxKeyword", "syntaxString", "syntaxVariable", "syntaxNumber", "syntaxType", "syntaxFunction"];
+
+// Stable across sorting, rename and reopening. Only hash visible titles.
+function titleColor(row: SessionRow): string {
+  let hash = 2166136261;
+  for (const char of row.sessionFile || row.sessionId || row.key) hash = Math.imul(hash ^ char.codePointAt(0)!, 16777619);
+  return TITLE_COLORS[(hash >>> 0) % TITLE_COLORS.length]!;
+}
 
 /** The working glyph, following Claude Code 2.1.304. */
 const SPINNER_FRAMES = ["·", "✢", "✳", "✶", "✻", "✽"] as const;
@@ -63,18 +74,6 @@ interface Node {
   id: string;
   position: number;
   index: number;
-}
-
-/** Fit both labels inside the border in terminal columns. */
-function topBorder(title: string, info: string, width: number): string {
-  if (width <= 0) return "";
-  if (width === 1) return "╭";
-  const inner = Math.max(0, width - 2);
-  const left = `─ ${title} `;
-  const right = info ? ` ${info} ─` : "─";
-  const fill = Math.max(0, inner - visibleWidth(left) - visibleWidth(right));
-  const content = left + "─".repeat(fill) + right;
-  return "╭" + padEndVisible(truncateToWidth(content, inner), inner) + "╮";
 }
 
 /** Pad to a column count, not a code-unit count. */
@@ -125,6 +124,12 @@ export class SessionsPanel {
   private readonly options: PanelOptions;
   private selected: string | null = null;
   private query = "";
+  private filter = 0;
+  private focused = true;
+  private hits = new Map<number, SessionRow>();
+  private tabHits: { start: number; end: number; filter: number }[] = [];
+  private scroll: "follow" | "wheel" | "reveal" = "follow";
+  private browse?: { selected: string | null; index: number; start: number; scroll: "wheel" | "follow" };
   private searchInput = createInput();
   private searching = false;
   private confirmation: SessionRow | null = null;
@@ -148,7 +153,6 @@ export class SessionsPanel {
   private sourceVersion: number | undefined;
   private orderedRows: SessionRow[] = [];
   private projection: { query: string; nodes: Node[]; rows: Node[]; byId: Map<string, Node>; groups: Map<Section, SessionRow[]> } | null = null;
-  private dataRevision = 0;
 
   constructor(options: PanelOptions) {
     this.options = options;
@@ -159,12 +163,20 @@ export class SessionsPanel {
     if (this.projection?.query === this.query) return this.projection;
     const groups = new Map<Section, SessionRow[]>(SECTIONS.map(s => [s, []]));
     const parsed = parseSearch(this.query);
+    const scores = new Map<SessionRow, number>();
     if (!parsed.error) for (const row of this.orderedRows) {
-      if (!this.query || matchSearch(row.searchText || [row.sessionId ?? "", row.name, row.cwd].join(" "), parsed).matches) groups.get(row.state)!.push(row);
+      if (this.query) {
+        const match = matchSearch(row.searchText || [row.sessionId ?? "", row.name, row.cwd].join(" "), parsed);
+        if (!match.matches) continue;
+        scores.set(row, match.score);
+      }
+      groups.get(row.state)!.push(row);
     }
+    if (scores.size) for (const group of groups.values()) group.sort((a, b) => scores.get(a)! - scores.get(b)!);
     const nodes: Node[] = [];
     const rows: Node[] = [];
     for (const section of SECTIONS) {
+      if ((this.filter === 1 && section === "closed") || (this.filter === 2 && section !== "closed")) continue;
       if (groups.get(section)!.length) nodes.push({ kind: "header", section, id: "header:" + section, position: nodes.length, index: -1 });
       for (const row of groups.get(section)!) {
         const node: Node = { kind: "row", section, row, id: row.key, position: nodes.length, index: rows.length };
@@ -195,6 +207,17 @@ export class SessionsPanel {
     this.selected = rows[this.selectedIndex]?.id ?? null;
   }
 
+  private selectFilter(filter: number): void {
+    if (filter === this.filter) return;
+    this.filter = filter;
+    this.projection = null;
+    this.scroll = "follow";
+    this.selected = null;
+    this.selectedIndex = this.windowStart = 0;
+    this.clampSelection();
+    this.revision++;
+  }
+
   private move(delta: number): void { this.select(this.selectedIndex + delta); }
   private jumpToEdge(edge: "first" | "last"): void { this.select(edge === "first" ? 0 : this.selectable().length - 1); }
 
@@ -212,7 +235,8 @@ export class SessionsPanel {
   private async open(row: SessionRow): Promise<void> {
     if (await this.attempt(() => (row.state === "closed" ? this.options.actions.reopen(row) : this.options.actions.focus(row)))) {
       this.searching = false;
-      this.options.close();
+      if (!this.query) this.browse = undefined;
+      if (!this.disposed) this.options.focusChat?.();
     }
   }
 
@@ -242,6 +266,13 @@ export class SessionsPanel {
       this.query = "";
       this.searchInput = createInput();
       this.searching = false;
+      if (this.browse) {
+        this.selected = this.browse.selected;
+        this.selectedIndex = this.browse.index;
+        this.windowStart = this.browse.start;
+        this.scroll = this.browse.scroll;
+        this.browse = undefined;
+      }
       this.clampSelection();
     };
     const open = async () => {
@@ -285,19 +316,26 @@ export class SessionsPanel {
             this.gTimer = setTimeout(() => (this.pendingG = false), 500);
           }
         }, false, "home/end/gg/G"),
-        command(["return", "right"], "open", open, 30),
+        command(["return"], "open", open, 5),
         command(["r"], "rename", () => { this.rename = { row, input: createInput(row.name, "") }; }, false),
-        command(["x"], row.state === "working" ? "interrupt" : row.state === "idle" ? "exit" : "delete", () => this.pressX(), false),
+        command(["x"], row.sideOnly ? "inspect Side" : row.state === "working" ? "interrupt" : row.state === "idle" ? "exit" : "delete", () => this.pressX(), false),
       ] : []),
-      command(["/"], "search", () => { this.searching = true; this.searchInput = createInput(this.query); }, 50),
+      command(["tab", "shift+tab"], "filter", data => {
+        this.selectFilter((this.filter + (matchesKey(data, "shift+tab") ? -1 : 1) + FILTERS.length) % FILTERS.length);
+      }, false),
+      command(["/"], "search", () => {
+        this.browse ??= { selected: this.selected, index: this.selectedIndex, start: this.windowStart, scroll: this.scroll === "wheel" ? "wheel" : "follow" };
+        this.searching = true;
+        this.searchInput = createInput(this.query);
+      }, 6),
       command(["R"], "rescan closed", async () => {
         await this.attempt(() => this.options.actions.rescan());
       }, false),
       command(["?"], "keys", () => { this.help = true; this.helpScroll = 0; }, 20),
-      ...(this.query ? [command(["escape"], "clear filter", clearSearch, 10)] : []),
-      command(this.query ? ["left", "q"] : ["escape", "left", "q"], "close", (data) => {
-        if (!isKeyRepeat(data)) this.options.close();
-      }, 10, undefined, 2),
+      command(["right"], "chat", () => this.options.focusChat?.(), 25),
+      command(["escape"], this.query ? "clear filter" : "close", data => {
+        if (!isKeyRepeat(data)) this.query ? clearSearch() : this.options.close();
+      }, 28),
     ];
   }
 
@@ -307,6 +345,7 @@ export class SessionsPanel {
 
   private hint(theme: any, width: number): string {
     if (this.rename?.generation) return truncateToWidth(theme.fg("muted", "Generating name… · ") + this.keyHint(theme, "esc", "cancel"), width);
+    if (this.busy === "open") return "";
     if (this.busy) return truncateToWidth(theme.fg("muted", `${this.busy}…`), width);
     if (this.confirmation) {
       const full = "x again to delete permanently";
@@ -315,13 +354,16 @@ export class SessionsPanel {
       return truncateToWidth(theme.fg("error", action) + theme.fg("muted", separator) + this.keyHint(theme, "esc", "cancel"), width);
     }
     const parts: string[] = [];
-    const separator = theme.fg("muted", " · ");
+    const compact = width < 44;
+    const separator = compact ? "  " : theme.fg("muted", " · ");
     let used = 0;
     const commands = this.commands().filter(command => command.footer)
       .sort((a, b) => (typeof a.footer === "number" ? a.footer : 50) - (typeof b.footer === "number" ? b.footer : 50));
     for (const command of commands) {
-      const gap = parts.length ? 3 : 0;
-      let part = this.keyHint(theme, commandKey(command, true), command.action);
+      const gap = parts.length ? visibleWidth(separator) : 0;
+      const key = compact && command.action === "open" ? "↵" : commandKey(command, true);
+      let part = this.keyHint(theme, key, command.action);
+      if (key === "?" && used + gap + visibleWidth(part) > width) part = theme.fg("dim", key);
       if (used + gap + visibleWidth(part) > width && command.keys.length > 1) {
         part = this.keyHint(theme, KEY_LABELS[command.keys[0]!] ?? command.keys[0]!, command.action);
       }
@@ -399,6 +441,7 @@ export class SessionsPanel {
     if (input.getValue() === before) return;
     this.error = null;
     if (this.searching) {
+      this.scroll = "follow";
       this.query = input.getValue();
       this.selected = null;
       this.selectedIndex = 0;
@@ -447,13 +490,72 @@ export class SessionsPanel {
     const command = this.commands().find((command) => command.fallback || command.keys.some(key => bindingMatches(data, key)));
     if (command) {
       this.revision++;
+      const targetsList = !this.rename && !this.help && command.keys.some(key =>
+        ["return", "x", "r", "up", "down", "pageUp", "pageDown", "g"].includes(key));
+      if (targetsList && this.scroll === "reveal") return;
+      if (targetsList && this.scroll === "wheel") {
+        this.scroll = "follow";
+        // Never act on an off-screen selection. Reveal first, then require a fresh keypress.
+        const pos = this.view().byId.get(this.selected ?? "")?.position ?? -1;
+        if (pos >= 0 && (pos < this.windowStart || pos >= this.windowStart + this.pageSize)) {
+          this.scroll = "reveal";
+          return;
+        }
+      }
+      if (targetsList && isKeyRepeat(data) && (command.keys.includes("return") || command.keys.includes("r"))) return;
       const pending = command.run(data);
       if (pending) {
         this.busy = command.action;
         try { await pending; }
-        finally { this.busy = null; this.refreshRows(); }
+        finally { this.busy = null; this.refreshRows(); this.revision++; }
       }
     } else if (this.rename || this.searching) this.editInput(data);
+  }
+
+  position() { return { filter: this.filter, start: this.windowStart }; }
+
+  restorePosition(view: { filter: number; start: number }): void {
+    if (this.isEditingText() || this.query || this.busy) return;
+    this.selectFilter(view.filter);
+    this.windowStart = view.start;
+    this.selected = null;
+    this.scroll = "follow";
+    this.revision++;
+  }
+
+  setFocused(value: boolean): void {
+    if (value === this.focused) return;
+    this.focused = value;
+    this.confirmation = null;
+    this.revision++;
+  }
+
+  async pointer(x: number, y: number, wheel = 0): Promise<void> {
+    if (this.busy || this.disposed || this.rename || this.confirmation) return;
+    if (wheel) {
+      if (this.help) this.helpScroll = Math.max(0, this.helpScroll + wheel);
+      else {
+        const limit = Math.max(0, this.nodes().length - this.pageSize);
+        this.windowStart = Math.max(0, Math.min(limit, this.windowStart + wheel));
+        this.scroll = "wheel";
+      }
+      this.revision++;
+      return;
+    }
+    if (this.help) return;
+    if (y === 1 && !this.searching) {
+      const tab = this.tabHits.find(hit => x >= hit.start && x < hit.end);
+      if (tab) this.selectFilter(tab.filter);
+      return;
+    }
+    const hit = this.hits.get(y);
+    if (!hit) return;
+    this.refreshRows();
+    const node = this.view().byId.get(hit.key);
+    if (!node?.row || node.row.sessionFile !== hit.sessionFile || node.row.sessionId !== hit.sessionId) return;
+    this.scroll = "follow";
+    this.select(node.index);
+    await this.handleInput("\r");
   }
 
   isEditingText(): boolean { return this.searching || this.rename !== null || this.help || this.confirmation !== null; }
@@ -492,7 +594,6 @@ export class SessionsPanel {
       else { this.rename.generation?.abort(); this.rename = null; this.error = "This session is no longer in the list."; }
     }
     this.projection = null;
-    this.dataRevision++;
     this.revision++;
   }
 
@@ -513,6 +614,7 @@ export class SessionsPanel {
     // Settle selection and scroll before caching the frame.
     this.clampSelection();
     this.scrollIntoView(height);
+    if (this.scroll === "reveal") this.scroll = "follow";
     const key = this.frameKey(theme, width, height, at);
     if (this.frameCache?.key === key && this.frameCache.theme === theme) return this.frameCache.lines;
     const lines = this.renderFrame(theme, width, height, at);
@@ -523,15 +625,19 @@ export class SessionsPanel {
   /** How many body lines fit, and the wrapped error lines that eat into them. */
   private bodyBudget(height: number, inner: number): { budget: number; errorLines: string[] } {
     const errorLines = this.error ? wrapTextWithAnsi(this.error, inner).slice(0, 2) : [];
-    return { budget: Math.max(1, height - 5 - errorLines.length - (this.searching ? 1 : 0)), errorLines };
+    const available = height - 5 - errorLines.length - (this.searching ? 1 : 0);
+    return { budget: Math.max(1, inner >= WIDE_INNER ? available : Math.floor(available / 2)), errorLines };
   }
 
   private scrollIntoView(height: number): void {
     const nodes = this.nodes();
     const { budget } = this.bodyBudget(height, this.innerWidth);
     const found = this.view().byId.get(this.selected ?? "")?.position ?? -1;
-    if (found >= 0) {
-      if (found < this.windowStart) this.windowStart = found;
+    if (this.scroll !== "wheel" && found >= 0) {
+      if (found <= this.windowStart) {
+        const heading = budget > 1 && nodes[found - 1]?.kind === "header";
+        this.windowStart = heading ? found - 1 : found;
+      }
       else if (found >= this.windowStart + budget) this.windowStart = found - budget + 1;
     }
     this.windowStart = Math.max(0, Math.min(this.windowStart, Math.max(0, nodes.length - budget)));
@@ -539,15 +645,36 @@ export class SessionsPanel {
 
   private innerWidth = 76;
 
-  private columns: { key: string; folderWidth: number; ageWidth: number } | null = null;
+  private highlight(theme: any, line: string): string {
+    if (!this.focused) return theme.bg("customMessageBg", theme.fg("muted", line));
+    if (this.rename || !theme.inverse) return theme.bg("selectedBg", line);
+    return theme.inverse(theme.fg("syntaxKeyword", theme.bold(line)));
+  }
 
   private renderFrame(theme: any, width: number, height: number, at: number): string[] {
     const inner = Math.max(1, width - 4);
+    const wide = inner >= WIDE_INNER;
+    this.hits.clear();
     const border = (s: string) => theme.fg("borderMuted", s);
     const total = this.nodes().length;
     const groups = this.view().groups;
     const liveCount = groups.get("working")!.length + groups.get("idle")!.length;
-    const info = `${liveCount} live · ${groups.get("closed")!.length} closed`;
+    const closedCount = groups.get("closed")!.length;
+    const counts = [liveCount + closedCount, liveCount, closedCount];
+    const labels = FILTERS.map((name, i) => name + " " + counts[i]);
+    const compact = labels.join("  ").length + 2 > inner;
+    this.tabHits = [];
+    let column = 2;
+    const tabs = FILTERS.map((name, filter) => {
+      const active = filter === this.filter;
+      const showCount = !compact || (active && 20 + String(counts[filter]).length <= inner);
+      const text = showCount ? labels[filter]! : name;
+      const label = active ? " " + text + " " : text;
+      const end = column + visibleWidth(label);
+      this.tabHits.push({ start: column, end, filter });
+      column = end + 2;
+      return active ? theme.bg("selectedBg", theme.bold(label)) : theme.fg("dim", label);
+    }).join("  ");
 
     // The filter stays visible after Enter: a list that is silently filtered is a
     // list whose rows appear to be missing.
@@ -559,8 +686,6 @@ export class SessionsPanel {
             ? `Sessions — filter: ${this.query}`
             : "Sessions";
 
-    const top = border(topBorder(title, info, width));
-    const bottom = border("╰" + "─".repeat(Math.max(0, width - 2)) + "╯");
     const { budget, errorLines } = this.bodyBudget(height, inner);
     const browsing = !this.help;
     const hasAbove = browsing && this.windowStart > 0;
@@ -572,45 +697,42 @@ export class SessionsPanel {
     } else {
       if (this.searching) body.push(this.searchInput.render(inner)[0]!);
       const nodes = this.nodes();
-      const columnKey = [inner, this.dataRevision, this.query, Math.floor(at / 1000)].join("\0");
-      if (this.columns?.key !== columnKey) {
-        const sample = this.selectable().slice(0, 200).map(n => n.row!);
-        this.columns = {
-          key: columnKey,
-          folderWidth: inner >= 68 ? Math.min(Math.max(0, ...sample.map(r => visibleWidth(shortCwd(r.cwd)))), Math.max(4, Math.floor(inner * 0.32))) : 0,
-          ageWidth: inner >= 52 ? Math.min(Math.max(0, ...sample.map(r => visibleWidth(ageOf(r, at)))), Math.max(3, Math.floor(inner * 0.14))) : 0,
-        };
-      }
-      const { folderWidth, ageWidth } = this.columns;
-      const rightWidth = this.selectable().length && ageWidth ? ageWidth + 1 + (folderWidth ? folderWidth + 2 : 0) : 0;
-
       const rows = nodes.slice(this.windowStart, this.windowStart + budget);
       for (const node of rows) {
         if (node.kind === "header") {
           const title = node.section[0]!.toUpperCase() + node.section.slice(1);
-          body.push(theme.fg("muted", truncateToWidth(" " + title, inner)));
+          if (!wide && node !== rows[0]) body.push("");
+          body.push(theme.fg("muted", theme.bold(title) + "  " + groups.get(node.section)!.length));
           continue;
         }
         const row = node.row!;
         const isSelected = node.id === this.selected;
-        const folder = truncateToWidth(shortCwd(row.cwd), folderWidth, "…");
-        const age = truncateToWidth(ageOf(row, at), ageWidth, "…"); // Age labels use one column per code unit.
-        const right = rightWidth ? (folderWidth ? padEndVisible(folder, folderWidth) + "  " : "") + age.padStart(ageWidth) + " " : "";
-        const glyph = row.state === "working" ? spinnerGlyphAt(at) : row.state === "idle" ? "○" : "·";
-        const styledGlyph = theme.fg("muted", glyph);
-        const leftWidth = Math.max(1, inner - rightWidth - (rightWidth ? 2 : 0));
-        const name = this.rename?.row.key === row.key
-          ? this.rename.input.render(Math.max(1, leftWidth - 4))[0]!
-          : row.current ? theme.bold(row.name) : row.name;
-        const left = isSelected
-          ? `❯ ${glyph} ${name}`
-          : `  ${styledGlyph} ${theme.fg(row.state === "closed" && !row.current ? "muted" : "text", name)}`;
-        const clippedLeft = truncateToWidth(left, leftWidth, "…");
-        const line = clippedLeft
-          + " ".repeat(Math.max(0, inner - visibleWidth(clippedLeft) - rightWidth))
-          + (isSelected ? right : theme.fg("dim", right));
-        const background = row.current ? "customMessageBg" : isSelected ? "selectedBg" : undefined;
-        body.push(background ? theme.bg(background, theme.fg("text", line)) : line);
+        const glyph = row.state === "working" ? spinnerGlyphAt(at) : row.current ? "●" : row.state === "idle" ? "○" : "·";
+        const editing = this.rename?.row.key === row.key;
+        const age = (row.sideOnly ? "Side " : "") + ageOf(row, at);
+        const time = isSelected && this.busy === "open" ? "Opening…"
+          : row.current && row.state === "working" ? "● " + age : age;
+        const metaWidth = wide ? Math.min(42, Math.floor(inner * 0.42)) : inner - 4;
+        const room = Math.max(1, metaWidth - 1 - visibleWidth(time));
+        const meta = padEndVisible(shortCwd(row.cwd, room), room) + " " + time;
+        const titleWidth = wide ? inner - metaWidth - 2 : inner;
+        const nameWidth = Math.max(1, titleWidth - 4);
+        const name = editing ? this.rename!.input.render(nameWidth)[0]! : truncateToWidth(row.name, nameWidth, "…");
+        this.hits.set(3 + body.length, row);
+        if (isSelected) {
+          const title = padEndVisible(`${this.focused ? "❯" : " "} ${glyph} ${name}`, titleWidth);
+          const line = title + (wide ? "  " + meta : "");
+          body.push(this.highlight(theme, line));
+        } else {
+          const dot = theme.fg(row.state === "working" ? "success" : row.current ? "accent" : "dim", glyph);
+          const title = "  " + dot + " " + theme.fg(titleColor(row), row.current ? theme.bold(name) : name);
+          body.push(wide ? padEndVisible(title, titleWidth) + theme.fg("dim", "  " + meta) : title);
+        }
+        if (!wide) {
+          this.hits.set(3 + body.length, row);
+          const detail = "    " + meta;
+          body.push(isSelected ? this.highlight(theme, detail) : theme.fg("dim", detail));
+        }
       }
       if (total === 0) body.push(theme.fg("dim", this.emptyMessage()));
     }
@@ -622,16 +744,15 @@ export class SessionsPanel {
     while (body.length < Math.max(1, height - 5)) body.push("");
 
     const hintWidth = Math.max(0, inner - (hasBelow ? 2 : 0));
-    const hint = padEndVisible(this.hint(theme, hintWidth), hintWidth) + (hasBelow ? theme.fg("muted", " ↓") : "");
-    const framed = [
-      top,
-      border("│") + " " + padEndVisible(hasAbove ? theme.fg("muted", "↑") : "", inner) + " " + border("│"),
-      ...body.map((line) => border("│") + " " + padEndVisible(truncateToWidth(line, inner), inner) + " " + border("│")),
-      border("│") + " " + hint + " ".repeat(Math.max(0, inner - visibleWidth(hint))) + " " + border("│"),
-      bottom,
-    ];
-
-    return framed.map((line) => padEndVisible(truncateToWidth(line, width), width));
+    const hint = padEndVisible(this.focused ? this.hint(theme, hintWidth) : theme.fg("dim", "← sessions"), hintWidth) + (hasBelow ? theme.fg("muted", " ↓") : "");
+    const heading = (this.focused ? theme.fg("accent", theme.bold(title)) : theme.fg("dim", title)) + (hasAbove ? theme.fg("muted", " ↑") : "");
+    const header = visibleWidth(heading) + 12 <= inner && this.focused && !this.help && !this.searching && !this.rename
+      ? padEndVisible(heading, inner - 10) + theme.fg("dim", "tab filter") : heading;
+    const lines = [header, tabs, border("─".repeat(inner)), ...body, hint, ""];
+    return lines.slice(0, height).map(line => {
+      const content = padEndVisible(truncateToWidth(line, inner, "…"), inner);
+      return truncateToWidth("  " + content + " " + (this.focused ? theme.fg("accent", "│") : border("│")), width);
+    });
   }
 
   /** Why the list is empty, told apart so a bad regex is not reported as no match. */
@@ -641,7 +762,7 @@ export class SessionsPanel {
       if (parsed.error) return `Search error: ${parsed.error}`;
       return "No session matches this search.";
     }
-    return "No sessions.";
+    return this.filter ? "No " + FILTERS[this.filter]!.toLowerCase() + " sessions." : "No sessions.";
   }
 
   needsRedraw(theme: any, width: number, height: number): boolean {

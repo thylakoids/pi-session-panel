@@ -111,9 +111,13 @@ test("production editing and rendering perform no registry scans between poll ti
   assert.equal(scans, initialScans, "keystrokes must only consume the snapshot");
   writeRecord(registry, { pid: process.pid, state: "idle", name: "Updated target", cwd: dir, updatedAt: 2 });
   poll();
+  assert.equal(scans, initialScans, "animation ticks do not scan the registry");
+  const now = performance.now();
+  t.mock.method(performance, "now", () => now + 300);
+  poll();
   assert.equal(scans, initialScans + 1);
   assert.match(component.render(100).join("\n"), /Updated target/);
-  component.handleInput("q");
+  component.handleInput("\x1b");
   await opened;
 });
 

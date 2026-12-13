@@ -39,6 +39,7 @@ function panel(rows: () => any[], actions: Partial<Record<string, unknown>> = {}
   const instance = new SessionsPanel({
     rows,
     close: () => calls.push("close"),
+    focusChat: () => calls.push("chat"),
     actions: {
       focus: () => calls.push("focus"),
       reopen: () => calls.push("reopen"),
@@ -59,20 +60,10 @@ function lastChar(line: string): string {
   return [...plain].at(-1) ?? "";
 }
 
-/**
- * The frame must be exactly `width` columns wide *and* closed: every interior
- * line ends on the right border, and the corners sit in the last column. Equal
- * widths alone do not prove that, because the final padding hides a short border.
- */
 function assertWidths(lines: string[], width: number) {
   for (const [index, line] of lines.entries()) {
     assert.equal(visibleWidth(line), width, `line ${index} is not ${width} wide`);
-  }
-  assert.equal(lastChar(lines[0]!), "╮", "top border must close");
-  assert.ok(!/[─╭]  +/.test(lines[0]!) && !/  +[─╮]/.test(lines[0]!), "top border must have no gap");
-  assert.equal(lastChar(lines.at(-1)!), "╯", "bottom border must close");
-  for (const [index, line] of lines.slice(1, -1).entries()) {
-    assert.equal(lastChar(line), "│", `interior line ${index + 1} must end on the border`);
+    assert.equal(lastChar(line), "│", "the divider must run the full height");
   }
 }
 
@@ -91,7 +82,7 @@ test("search and rename keep their input and frame within narrow widths", async 
   for (const width of [24, 32, 40]) assertWidths(instance.render(theme, width, 12), width);
 });
 
-test("a CJK session name does not shift the right-hand columns", () => {
+test("a CJK session name does not shift the metadata below it", () => {
   const rows = [
     row({ key: "live:1", name: "为什么回测的滑点模型偏高", cwd: "/Users/x/FutTrader" }),
     row({ key: "live:2", name: "short", cwd: "/Users/x/Blog" }),
@@ -100,8 +91,6 @@ test("a CJK session name does not shift the right-hand columns", () => {
   const lines = instance.render(theme, 100, 20);
   assertWidths(lines, 100);
 
-  // The right-hand block is two fixed columns, so every row's folder must start at
-  // the same terminal column regardless of how wide the name before it is.
   const starts = lines
     .filter((line) => line.includes("FutTrader") || line.includes("Blog"))
     .map((line) => visibleWidth(line.slice(0, line.search(/FutTrader|Blog/))));
@@ -109,15 +98,35 @@ test("a CJK session name does not shift the right-hand columns", () => {
   assert.equal(starts[0], starts[1], "folder column must be aligned");
 });
 
-test("narrow lists give titles space before directory and age columns", () => {
+test("drag breakpoint preserves the same selection, pointer targets and focus cues", async () => {
+  const rows = [row({ name: "First" }), row({ key: "two", name: "Second", cwd: "/tmp/project" })];
+  const { instance, calls } = panel(() => rows);
+  const narrow = instance.render(theme, 56, 16);
+  const title = narrow.findIndex(line => line.includes("Second"));
+  assert.match(narrow[title + 1]!, /project/);
+  await instance.pointer(6, title + 1);
+  assert.deepEqual(calls, ["focus", "chat"]);
+  assert.equal(instance.selectedKey(), "two");
+  const wide = instance.render(theme, 57, 16);
+  assertWidths(wide, 57);
+  assert.match(wide.join("\n"), /❯ ○ Second.*project/);
+  instance.setFocused(false);
+  assert.match(instance.render(theme, 57, 16).join("\n"), /← sessions/);
+  instance.setFocused(true);
+  assert.match(instance.render(theme, 57, 16).join("\n"), /tab filter/);
+  await instance.pointer(6, 5, -1);
+  assert.equal(instance.selectedKey(), "two");
+});
+
+test("narrow lists show directory and age below the title", () => {
   const { instance } = panel(() => [row({ name: "A complete session title", cwd: "/tmp/VeryLongDirectory", updatedAt: Date.now() - 120_000 })]);
   const lines = instance.render(theme, 40, 12);
   assertWidths(lines, 40);
   assert.match(lines.join("\n"), /A complete session title/);
-  assert.doesNotMatch(lines.join("\n"), /VeryLongDirectory|2m/);
+  assert.match(lines[lines.findIndex(line => line.includes("A complete session title")) + 1]!, /VeryLongDirectory +2m/);
 });
 
-test("routine rows stay neutral and closed titles recede until selected", async () => {
+test("titles keep their theme color through rename and reopen; selection overrides it", async () => {
   const foregrounds: { token: string; text: string }[] = [];
   const backgrounds: { token: string; text: string }[] = [];
   const painted = { ...theme,
@@ -131,34 +140,49 @@ test("routine rows stay neutral and closed titles recede until selected", async 
     row({ key: "closed:target", state: "closed", sessionFile: "/tmp/target.jsonl", name: "closed title" }),
   ];
   const { instance } = panel(() => rows);
-  const first = instance.render(painted, 80, 16).join("\n");
+  const first = instance.render(painted, 80, 20).join("\n");
   assert.match(first, /○ idle title/);
   assert.match(first, /· closed title/);
-  for (const title of ["working title", "idle title"]) {
-    assert.ok(foregrounds.some(({ token, text }) => token === "text" && text === title));
-  }
-  assert.ok(foregrounds.some(({ token, text }) => token === "muted" && text === "closed title"));
-  assert.ok(foregrounds.some(({ token, text }) => token === "muted" && text === "·"));
+  const color = (name: string) => foregrounds.find(entry => entry.text === name)?.token;
+  const identity = color("closed title");
+  for (const title of ["working title", "idle title", "closed title"]) assert.match(color(title)!, /^syntax/);
   assert.ok(backgrounds.some(({ token, text }) => token === "selectedBg" && text.startsWith("❯") && visibleWidth(text) === 76));
-  assert.ok(!foregrounds.some(({ token }) => /^(syntax|success|accent|warning|error)/.test(token)), "routine browsing adds no emphasis colors");
 
   await instance.handleInput("G");
   foregrounds.length = backgrounds.length = 0;
-  instance.render(painted, 80, 16);
+  instance.render(painted, 80, 20);
   const selected = backgrounds.find(({ token, text }) => token === "selectedBg" && text.startsWith("❯ · closed title"));
   assert.ok(selected && visibleWidth(selected.text) === 76, "closed selection fills the row");
-  assert.ok(foregrounds.some(({ token, text }) => token === "text" && text === selected?.text), "selected closed rows regain normal contrast");
-  assert.ok(!foregrounds.some(({ token, text }) => token === "muted" && text.includes("closed title")));
+  assert.equal(color("closed title"), undefined);
 
   rows = rows.map((entry) => entry.key === "closed:target"
     ? row({ key: "live:reopened", sessionFile: "/tmp/target.jsonl", name: "renamed and reopened", state: "idle" })
     : entry);
   await instance.handleInput("\x1b[H");
   foregrounds.length = 0;
-  instance.render(painted, 80, 16);
-  assert.ok(foregrounds.some(({ token, text }) => token === "text" && text === "renamed and reopened"), "reopened rows use normal text");
+  instance.render(painted, 80, 20);
+  assert.equal(color("renamed and reopened"), identity);
 });
 
+
+test("Tab cycles All, Live, Closed and Shift+Tab goes back without changing section order", async () => {
+  const rows = [row({ key: "history", state: "closed" }), row({ key: "here", current: true }), row({ key: "busy", state: "working" })];
+  const { instance } = panel(() => rows);
+  const visible = () => {
+    const lines = instance.render(theme, 32, 24);
+    assertWidths(lines, 32);
+    return instance.nodes().filter(node => node.row).map(node => node.id);
+  };
+  assert.deepEqual(visible(), ["busy", "here", "history"]);
+  await instance.handleInput("\t");
+  assert.deepEqual(visible(), ["busy", "here"]);
+  assert.equal(instance.selectedKey(), "here");
+  await instance.handleInput("\t");
+  assert.deepEqual(visible(), ["history"]);
+  assert.equal(instance.selectedKey(), "history");
+  await instance.handleInput("\x1b[Z");
+  assert.deepEqual(visible(), ["busy", "here"]);
+});
 
 test("background refresh preserves group order, selection and an active rename draft", async () => {
   let rows = [row({ key: "live:1", name: "first" }), row({ key: "live:2", name: "second" })];
@@ -181,14 +205,14 @@ test("paging includes section headings and shows overflow at the edges", async (
     ...Array.from({ length: 3 }, (_, index) => row({ key: `closed:${index}`, state: "closed" })),
   ];
   const { instance } = panel(() => rows);
-  const first = instance.render(theme, 80, 10);
+  const first = instance.render(theme, 40, 15);
   assert.ok(first.at(-2)!.endsWith("↓ │"));
-  assert.ok(!first[1]!.includes("↑"));
+  assert.ok(!first[0]!.includes("↑"));
   await instance.handleInput("\x1b[6~");
   assert.equal(instance.selectedKey(), "idle:1", "one page counts headers as screen rows");
   await instance.handleInput("G");
-  const last = instance.render(theme, 80, 10);
-  assert.ok(last[1]!.includes("↑"));
+  const last = instance.render(theme, 40, 15);
+  assert.ok(last[0]!.includes("↑"));
   assert.ok(!last.at(-2)!.endsWith("↓ │"));
 });
 
@@ -270,15 +294,15 @@ test("Enter opens the selected live or closed session", async () => {
   for (const state of ["working", "idle", "closed"]) {
     const { instance, calls } = panel(() => [row({ state })]);
     await instance.handleInput("\r");
-    assert.deepEqual(calls, [state === "closed" ? "reopen" : "focus", "close"], state);
+    assert.deepEqual(calls, [state === "closed" ? "reopen" : "focus", "chat"], state);
   }
 });
 
-test("right opens a list selection but remains caret movement while editing", async () => {
+test("right focuses chat without opening a selection but remains caret movement while editing", async () => {
   for (const state of ["idle", "closed"]) {
     const { instance, calls } = panel(() => [row({ state })]);
     await instance.handleInput("\x1b[C");
-    assert.deepEqual(calls, [state === "closed" ? "reopen" : "focus", "close"]);
+    assert.deepEqual(calls, ["chat"]);
   }
   const { instance, calls } = panel(() => [row({ name: "abc" })]);
   await instance.handleInput("r");
@@ -487,7 +511,7 @@ test("enter opens the selected search result directly", async () => {
   assert.equal(instance.selectedKey(), "live:1");
   instance.handleInput("\x1b[B");
   await instance.handleInput("\r");
-  assert.deepEqual(calls, ["focus", "close"]);
+  assert.deepEqual(calls, ["focus", "chat"]);
   assert.equal(instance.isEditingText(), false);
 });
 
@@ -497,7 +521,7 @@ test("search enter reopens a closed result and ignores an empty result set", asy
   instance.handleInput("/");
   instance.handleInput("a");
   await instance.handleInput("\r");
-  assert.deepEqual(calls, ["reopen", "close"]);
+  assert.deepEqual(calls, ["reopen", "chat"]);
 
   const empty = panel(() => rows);
   empty.instance.handleInput("/");
@@ -506,7 +530,7 @@ test("search enter reopens a closed result and ignores an empty result set", asy
   assert.deepEqual(empty.calls, []);
 });
 
-test("changing search starts at the first result and clearing keeps that session selected", async () => {
+test("changing search starts at the first result and clearing restores the original position", async () => {
   const rows = Array.from({ length: 12 }, (_, index) => row({ key: `live:${index}`, name: `session ${index}` }));
   const { instance } = panel(() => rows);
   await instance.handleInput("G");
@@ -515,7 +539,7 @@ test("changing search starts at the first result and clearing keeps that session
   assert.equal(instance.selectedKey(), "live:0", "the old list index must not choose a search result");
   await instance.handleInput("\x1b[B");
   await instance.handleInput("\x1b");
-  assert.equal(instance.selectedKey(), "live:1", "clearing search keeps the selected session");
+  assert.equal(instance.selectedKey(), "live:11", "clearing search restores the previous selection");
 });
 
 test("page keys navigate a screen at a time and Home/End reach the edges", async () => {
@@ -545,10 +569,10 @@ test("opening a search result cannot be submitted twice while pending", async ()
   const pending = instance.handleInput("\r");
   await instance.handleInput("\r");
   assert.equal(opened, 1);
-  assert.match(instance.render(theme, 80, 12).join("\n"), /open…/);
+  assert.match(instance.render(theme, 80, 12).join("\n"), /session one.*Opening…/);
   finish();
   await pending;
-  assert.deepEqual(calls, ["close"]);
+  assert.deepEqual(calls, ["chat"]);
 });
 
 test("a failed search action leaves the query editable", async () => {
@@ -579,7 +603,7 @@ test("rename edits the selected row in place and keeps the full session list", a
   // The caret is drawn where it is, not at the end of the draft: the whole point
   // of moving it is that the next character lands in a visible place.
   const drawn = instance.render(theme, 80, 20).join("\n");
-  assert.ok(drawn.includes(`❯ ○ a${CURSOR_MARKER}${renderFakeCursor("b")}c`), "the caret stays in the selected row");
+  assert.ok(drawn.includes(`❯ ● a${CURSOR_MARKER}${renderFakeCursor("b")}c`), "the caret stays in the selected row");
   for (const text of ["Sessions", "Working", "Idle", "Closed", "Worker", "Other idle", "History"]) assert.ok(drawn.includes(text), text);
   assert.doesNotMatch(drawn, /Rename session/);
 
@@ -697,14 +721,18 @@ test("the panel dispatches left itself and help consumes it", async () => {
   await instance.handleInput("\x1b[D");
   assert.deepEqual(calls, [], "left closes help first");
   await instance.handleInput("\x1b[D");
-  assert.deepEqual(calls, ["close"], "left in the list closes the panel");
+  await instance.handleInput("q");
+  assert.deepEqual(calls, [], "left and q keep the sidebar open");
+  await instance.handleInput("\x1b");
+  assert.deepEqual(calls, ["close"]);
 });
 
 test("the hint row says what the keys do in the current mode", () => {
   const rows = [row({ key: "live:1", name: "alpha" })];
   const { instance } = panel(() => rows);
   const normal = instance.render(theme, 120, 24).join("\n");
-  assert.match(normal, /enter\/→ open/, "the list hint advertises both ways to open");
+  assert.match(normal, /enter open/);
+  assert.match(normal, /→ chat/);
   assert.match(normal, /\? keys/, "complete actions remain available in help");
   instance.handleInput("/");
   const searching = instance.render(theme, 120, 24).join("\n");
@@ -723,8 +751,7 @@ test("compact footers keep help visible and leave secondary actions in the key l
     const lines = instance.render(theme, width, 12);
     assertWidths(lines, width);
     const footer = lines.at(-2)!;
-    assert.match(footer, /\? keys/);
-    assert.match(footer, /close/);
+    assert.match(footer, /↵ open.*\/ search.*\?/);
     assert.doesNotMatch(footer, /rename|interrupt|delete/);
   }
   await instance.handleInput("?");
@@ -917,7 +944,7 @@ test("every working row draws the same glyph", () => {
   // far apart (1744 / 1729 / 321), so the assertion actually discriminates.
   const rows = [
     row({ key: "live:11729", state: "working", name: "one", workingSince: 1_700_000_000_000, updatedAt: 1_700_000_000_000 }),
-    row({ key: "live:12561", state: "working", name: "two", workingSince: 1_700_000_000_000, updatedAt: 1_700_000_000_000 }),
+    row({ key: "live:12561", state: "working", current: true, name: "two", workingSince: 1_700_000_000_000, updatedAt: 1_700_000_000_000 }),
     row({ key: "live:14002", state: "working", name: "three", workingSince: 1_700_000_000_000, updatedAt: 1_700_000_000_000 }),
   ];
   const { instance } = panel(() => rows);
@@ -927,13 +954,16 @@ test("every working row draws the same glyph", () => {
     const base = 1_700_000_000_000;
     for (let ms = 0; ms <= 2000; ms += 100) {
       Date.now = () => base + ms;
-      const lines = instance.render(theme, 100, 20);
-      const glyphs = lines
-        .filter((line) => line.includes("one") || line.includes("two") || line.includes("three"))
-        .map((line) => line.match(glyph)?.[0])
-        .filter((g): g is string => g !== undefined);
-      assert.equal(glyphs.length, 3, `expected three working rows at ${ms}ms`);
-      assert.equal(new Set(glyphs).size, 1, `rows differ at ${ms}ms: ${glyphs.join(" ")}`);
+      for (const width of [36, 100]) {
+        const lines = instance.render(theme, width, 20);
+        const titles = lines.filter(line => / (one|two|three) /.test(line));
+        assert.equal(titles.length, 3);
+        // Check the title column, not just the presence of a spinner anywhere in the row.
+        const frames = titles.map(line => line[4]!);
+        assert.match(frames[0]!, glyph);
+        assert.equal(new Set(frames).size, 1, "all Working titles must share a frame and column");
+        assert.match(lines.join("\n"), /● \d+s/);
+      }
     }
   } finally {
     Date.now = realNow;

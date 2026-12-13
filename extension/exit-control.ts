@@ -9,6 +9,8 @@ export interface ExitControl {
   endpoint: string;
   token: string;
 }
+export interface PanelView { width?: number; filter: number; start: number }
+export interface Presentation extends PanelView { server: string; pane: string }
 export interface ExitTarget {
   pid: number;
   sessionFile?: string;
@@ -25,6 +27,7 @@ const MAX_MESSAGE = 4096;
 export async function createExitControl(options: {
   target(): ExitTarget;
   shutdown(): void;
+  present?(view: Presentation): void;
 }): Promise<ExitController> {
   const directory = mkdtempSync(join(tmpdir(), "pi-exit-"));
   const registration = { endpoint: join(directory, "control.sock"), token: randomUUID() };
@@ -47,11 +50,24 @@ export async function createExitControl(options: {
       handled = true;
       try {
         const request = JSON.parse(text.slice(0, text.indexOf("\n")));
-        if (closed || stopping || request?.action !== "exit" || request.token !== registration.token) {
+        if (closed || stopping || (request?.action !== "exit" && request?.action !== "present") || request.token !== registration.token) {
           throw new Error("This Pi instance changed or is unavailable. Reload the target and refresh the panel.");
         }
         const current = options.target();
-        if (request.pid !== current.pid || request.sessionFile !== current.sessionFile || !current.idle) {
+        if (request.pid !== current.pid || request.sessionFile !== current.sessionFile) {
+          throw new Error("The target session changed. Refresh the panel.");
+        }
+        if (request.action === "present") {
+          const view = request.view;
+          if (!options.present || !view || !Number.isSafeInteger(view.start) || view.start < 0 ||
+              ![0, 1, 2].includes(view.filter) || (view.width !== undefined && (!Number.isSafeInteger(view.width) || view.width < 1))) {
+            throw new Error("Invalid workspace request.");
+          }
+          options.present(view);
+          socket.end('{"ok":true}\n');
+          return;
+        }
+        if (!current.idle) {
           throw new Error("The target is no longer idle or its session changed. Refresh the panel.");
         }
         // No await between the target's own state check and its shutdown call.
@@ -87,6 +103,14 @@ export async function createExitControl(options: {
 
 /** A failed channel never falls back to sending a signal to its PID. */
 export function requestExit(control: ExitControl, target: Pick<ExitTarget, "pid" | "sessionFile">): Promise<void> {
+  return requestControl(control, target);
+}
+
+export function requestPresent(control: ExitControl, target: Pick<ExitTarget, "pid" | "sessionFile">, view: Presentation) {
+  return requestControl(control, target, view);
+}
+
+function requestControl(control: ExitControl, target: Pick<ExitTarget, "pid" | "sessionFile">, view?: Presentation): Promise<void> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(control.endpoint);
     socket.setEncoding("utf8");
@@ -100,15 +124,15 @@ export function requestExit(control: ExitControl, target: Pick<ExitTarget, "pid"
     };
     const timer = setTimeout(() => finish(new Error("The target Pi did not answer. Reload the target and refresh the panel.")), DEADLINE_MS);
     socket.on("error", () => finish(new Error("Cannot contact this Pi instance. Reload the target and refresh the panel.")));
-    socket.on("end", () => { if (!finished) finish(new Error("The target Pi closed without confirming exit. Refresh the panel.")); });
-    socket.on("connect", () => socket.write(JSON.stringify({ action: "exit", token: control.token, ...target }) + "\n"));
+    socket.on("end", () => { if (!finished) finish(new Error("The target Pi closed without confirming the request. Refresh the panel.")); });
+    socket.on("connect", () => socket.write(JSON.stringify({ action: view ? "present" : "exit", view, token: control.token, pid: target.pid, sessionFile: target.sessionFile }) + "\n"));
     socket.on("data", chunk => {
       text += chunk.toString("utf8");
       if (text.length > MAX_MESSAGE) { finish(new Error("Invalid response from the target Pi.")); return; }
       if (!text.includes("\n")) return;
       try {
         const reply = JSON.parse(text.slice(0, text.indexOf("\n")));
-        finish(reply?.ok === true ? undefined : new Error(typeof reply?.error === "string" ? reply.error : "The target Pi refused to exit."));
+        finish(reply?.ok === true ? undefined : new Error(typeof reply?.error === "string" ? reply.error : "The target Pi refused the request."));
       } catch { finish(new Error("Invalid response from the target Pi.")); }
     });
   });

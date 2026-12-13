@@ -84,11 +84,11 @@ async function harness(t: TestContext, late = false, empty = false) {
 test("production Idle x exposes an already indexed target at the top of Closed without R", async t => {
   const h = await harness(t);
   await h.scanned;
-  await until(() => h.screen().includes("41 closed"));
-  assert.match(h.screen(), /❯ ○ Target session/);
+  await until(() => h.screen().includes("Closed 41"));
+  assert.match(h.screen(), /❯ ● Target session/);
   await h.exit();
   const screen = h.screen();
-  assert.match(screen, /0 live · 42 closed/);
+  assert.match(screen, /Live 0 +Closed 42/);
   assert.match(screen, /Closed[^]*· Target session/);
   assert.ok(screen.indexOf("Target session") < screen.indexOf("Older session"));
 });
@@ -101,17 +101,17 @@ test("a history scan started before the target file existed cannot erase a succe
   assert.match(h.screen(), /Closed[^]*· Target session/);
   h.release();
   await until(() => h.screen().includes("Older session"));
-  assert.match(h.screen(), /0 live · 2 closed/);
+  assert.match(h.screen(), /Live 0 +Closed 2/);
   assert.match(h.screen(), /Closed[^]*· Target session/);
 });
 
 test("Idle x deletes a metadata-only session without adding it to Closed", async t => {
   const h = await harness(t, false, true);
   await h.scanned;
-  await until(() => h.screen().includes("41 closed"));
+  await until(() => h.screen().includes("Closed 41"));
   await h.exit();
   assert.equal(existsSync(h.file), false);
-  assert.match(h.screen(), /0 live · 41 closed/);
+  assert.match(h.screen(), /Live 0 +Closed 41/);
   assert.doesNotMatch(h.screen(), /Target session|new session/);
 });
 
@@ -121,6 +121,6 @@ test("Idle x on an unpersisted session does not create a phantom Closed row", as
   await h.exit();
   h.release();
   await until(() => h.screen().includes("Older session"));
-  assert.match(h.screen(), /0 live · 1 closed/);
+  assert.match(h.screen(), /Live 0 +Closed 1/);
   assert.doesNotMatch(h.screen(), /Target session|new session/);
 });

@@ -2,9 +2,12 @@ import { execFileSync } from "node:child_process";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { createGestureEditor } from "./editor.ts";
+import { WorkspaceLayout } from "./sidebar.ts";
+import { ConversationView } from "./conversation.ts";
+import { SideThread } from "./side.ts";
 import { SessionsPanel } from "./panel.ts";
 import { discardEmptySession, closedScanDir, insertClosed, scanClosed, sessionFileId, type ClosedIndex } from "./closed.ts";
 import { readClosedCache, writeClosedCache, type CachedClosedRow } from "./closed-cache.ts";
@@ -13,10 +16,11 @@ import { createNamer, generateSessionTitle } from "./naming.ts";
 import { createRowsSource } from "./live.ts";
 import { readRecord, readRegistry, registryDir, removeRecord, writeRecord, type RegistryRecord } from "./registry.ts";
 import type { SessionRow } from "./types.ts";
-import { focusTmuxPane } from "./tmux-focus.ts";
+import { currentClient } from "./tmux-focus.ts";
+import { hasWorkers, parallelWorkspace, presentWorkspace, returnToSource, withResumeLock } from "./workspace.ts";
 import { readProcessIdentity } from "./process-identity.ts";
 import { stopRegisteredSession } from "./exit.ts";
-import { createExitControl, type ExitController } from "./exit-control.ts";
+import { createExitControl, type ExitController, type PanelView } from "./exit-control.ts";
 
 /** Run one tmux command, surfacing its stderr as the error message. */
 function runTmux(args: string[]): string {
@@ -29,6 +33,8 @@ function runTmux(args: string[]): string {
 }
 
 export default function (pi: ExtensionAPI) {
+  // A worker belongs to its parent, not the list of main workspaces.
+  if (process.env.PI_SUBAGENT_ID && process.env.PI_SUBAGENT_SESSION) return;
   const agentDir = getAgentDir();
   const registry = registryDir(agentDir);
 
@@ -79,8 +85,23 @@ export default function (pi: ExtensionAPI) {
     const generation = exitGeneration;
     void createExitControl({
       target: () => ({ pid: self.pid, sessionFile: ctx?.sessionManager.getSessionFile(),
-        idle: Boolean(ctx && self.state === "idle" && ctx.isIdle()) }),
+        idle: Boolean(ctx && self.state === "idle" && ctx.isIdle() && !sideView?.hasDraft) }),
       shutdown: () => ctx?.shutdown(),
+      present: view => {
+        if (ctx?.mode !== "tui" || !self.pane || view.pane !== self.pane || !view.server ||
+            view.server !== process.env.TMUX?.split(",").at(-2)) throw new Error("Not on this tmux server.");
+        if (mounted) {
+          dock.leftWidth = view.width;
+          mounted.restorePosition(view);
+          dock.chat();
+          dock.redraw();
+          return;
+        }
+        // Dispatch the registered extension command, never paste into the editor.
+        if (!pi.getCommands().some(c => c.name === "sessions" && c.source === "extension")) throw new Error("No sessions command.");
+        incoming = view;
+        pi.sendUserMessage("/sessions", { expandPromptTemplates: true });
+      },
     }).then(controller => {
       if (generation !== exitGeneration) { controller.close(); return; }
       exitController = controller;
@@ -104,8 +125,13 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  const setState = (state: RegistryRecord["state"]) => {
+  let mainBusy = false;
+  const syncActivity = (force = false) => {
+    const sideOnly = !mainBusy && Boolean(side?.busy);
+    const state = mainBusy || sideOnly ? "working" : "idle";
+    if (!force && self.state === state && Boolean(self.sideOnly) === sideOnly) return;
     self.state = state;
+    self.sideOnly = sideOnly || undefined;
     self.workingSince = state === "working" ? Date.now() : undefined;
     syncSession(true);
   };
@@ -160,10 +186,51 @@ export default function (pi: ExtensionAPI) {
   const rowsSource = createRowsSource(() => readRegistry(registry).live, () => closedIndex?.rows, self);
 
   // ── panel ───────────────────────────────────────────────────────────────────
-  let panelOpen = false;
+  let mounted: SessionsPanel | undefined;
+  let incoming: PanelView | undefined;
+  const dock = new WorkspaceLayout();
+  let side: SideThread | undefined;
+  let sideView: ConversationView | undefined;
+  const keepSide = () => Boolean(side?.busy || side?.lines.length || sideView?.hasDraft);
+  const discardSide = () => {
+    side?.dispose();
+    side = undefined;
+    sideView = undefined;
+  };
+  function showSide(context: ExtensionContext, text = "") {
+    if (context.mode !== "tui") return;
+    side ??= new SideThread(() => pi.getActiveTools(), () => {
+      syncActivity();
+      if (dock.has("right")) dock.redraw();
+    });
+    const thread = side;
+    void dock.open(context, "right", true, (tui, theme, close) => {
+      sideView ??= new ConversationView(tui, theme, thread, context, dock.chat, () => { discardSide(); syncActivity(); });
+      return sideView.mount(close);
+    }).catch(error => context.ui.notify(String(error), "error"));
+    if (!text.trim()) return;
+    if (thread.busy) {
+      context.ui.setEditorText("/side " + text);
+      context.ui.notify("Side is busy. Kept your question in Main.", "warning");
+      return;
+    }
+    void thread.ask(context, text.trim());
+  }
 
-  async function openPanel(context: ExtensionContext): Promise<void> {
-    if (panelOpen) return;
+  // Pi replaces the entire extension instance on resume. Only the new instance
+  // may mount the sidebar, using the fresh command context from withSession.
+  const resumePanel = (next: ExtensionCommandContext, view: PanelView) => {
+    if (next.sessionManager.getSessionFile() !== self.sessionFile) return;
+    incoming = view;
+    showPanel(next, false);
+  };
+  function showPanel(context: ExtensionCommandContext, focus = true) {
+    if (dock.has("left")) { if (focus) dock.focus("left"); return; }
+    // A docked sidebar must not hold Pi's command loop while the editor is active.
+    void openPanel(context, focus).catch(error => context.ui.notify(String(error), "error"));
+  }
+
+  async function openPanel(context: ExtensionCommandContext, focus: boolean): Promise<void> {
     if (context.mode !== "tui") {
       context.ui.notify("The sessions panel needs interactive mode.", "warning");
       return;
@@ -174,89 +241,91 @@ export default function (pi: ExtensionAPI) {
     }
     if (!fresh) void runScan(context).catch(() => { /* Keep cached rows; retry on next open. */ });
     rowsSource.refresh();
-    panelOpen = true;
-
-    try {
-      await context.ui.custom(
-        (tui: any, theme: any, _bindings: any, done: (value?: unknown) => void) => {
-          let closed = false;
-          let timer: ReturnType<typeof setInterval>;
-          const close = () => {
-            if (closed) return;
-            closed = true;
-            clearInterval(timer);
-            panel.dispose();
-            done(undefined);
-          };
-
-          const panel = new SessionsPanel({
-            rows: () => rowsSource.rows,
-            rowsVersion: () => rowsSource.version,
-            close,
-            actions: {
-              focus: focusPane,
-              reopen: restore,
-              interrupt,
-              exit,
-              remove: removeSession,
-              rename,
-              generateName: (row, signal) => {
-                if (row.state === "closed") checkClosed(row);
-                return generateSessionTitle(context, row.sessionFile, readConfig(agentDir).titleModel, signal);
-              },
-              rescan: () => runScan(context),
-            },
-          });
-
-          // Poll data at 50ms without rebuilding unchanged projections.
-          let columns = 80;
-          const height = () => Math.max(8, Math.min(40, Math.floor((tui.terminal?.rows ?? 40) * 0.85)));
-          timer = setInterval(() => {
-            rowsSource.refresh();
-            if (!closed && panel.needsRedraw(theme, columns, height())) tui.requestRender();
-          }, 50);
-
-          return {
-            invalidate: () => panel.invalidate(),
-            render: (nextColumns: number) => {
-              columns = nextColumns;
-              return panel.render(theme, columns, height());
-            },
-            handleInput: (data: string) => {
-              const pending = panel.handleInput(data);
-              tui.requestRender();
-              void pending.finally(() => { if (!closed) tui.requestRender(); });
-            },
-            dispose: () => {
-              closed = true;
-              clearInterval(timer);
-              panel.dispose();
-            },
-          };
-        },
-        {
-          overlay: true,
-          overlayOptions: () => ({
-            anchor: "center",
-            width: Math.max(1, Math.min(112, Math.floor((process.stdout.columns ?? 100) * 0.92))),
-            maxHeight: "85%",
-            margin: 1,
+    const initial = incoming;
+    incoming = undefined;
+    if (initial) dock.leftWidth = initial.width;
+    const view = () => ({ width: dock.leftWidth, ...mounted!.position() });
+    await dock.open(context, "left", focus, (tui, theme, close) => {
+      const panel = new SessionsPanel({
+        rows: () => rowsSource.rows,
+        rowsVersion: () => rowsSource.version,
+        close,
+        focusChat: dock.chat,
+        actions: {
+          focus: async row => {
+            if (row.current) return;
+            if (!self.pane || !row.pane) throw new Error("Both sessions need tmux.");
+            const record = readRecord(registry, Number(row.key.slice(5)));
+            if (!record || record.pane !== row.pane || record.sessionFile !== row.sessionFile ||
+                record.exitControl?.token !== row.exitControl?.token) throw new Error("Target changed. Refresh with R.");
+            await presentWorkspace(self.pane, currentClient(self.pane, runTmux), record, view(), runTmux, scanController.signal);
+          },
+          reopen: row => withResumeLock(registry, row.sessionFile!, async () => {
+            checkClosed(row);
+            const position = view();
+            const busy = keepSide() || !context.isIdle() || context.hasPendingMessages() || Boolean(context.ui.getEditorText?.());
+            const workers = self.pane && ctx && hasWorkers(self.pane, row.sessionFile!, runTmux);
+            if (busy || workers) {
+              if (!self.pane || process.env.PI_SUBAGENT_TREE) throw new Error("Parallel resume needs a root Pi in tmux.");
+              return parallelWorkspace({ run: runTmux, registry, agentDir, source: self.pane, row, view: position,
+                sessionDir: closedScanDir(context.sessionManager), signal: scanController.signal });
+            }
+            const finishHandoff = dock.hold();
+            try {
+              const result = await context.switchSession(row.sessionFile!, {
+                withSession: async next => {
+                  // Release and remount in one turn, before the next terminal paint.
+                  finishHandoff();
+                  process.emit("pi-session-panel:resume", next, position);
+                },
+              });
+              if (result?.cancelled) throw new Error("Session switch cancelled.");
+            } finally {
+              finishHandoff();
+            }
           }),
+          interrupt,
+          exit,
+          remove: removeSession,
+          rename,
+          generateName: (row, signal) => {
+            if (row.state === "closed") checkClosed(row);
+            return generateSessionTitle(context, row.sessionFile, readConfig(agentDir).titleModel, signal);
+          },
+          rescan: () => runScan(context),
         },
-      );
-    } finally {
-      panelOpen = false;
-    }
+      });
+
+      mounted = panel;
+      if (initial) panel.restorePosition(initial);
+      let lastPoll = performance.now();
+      let focused = focus;
+      const timer = setInterval(() => {
+        const width = dock.width("left");
+        if (!width) return;
+        const now = performance.now();
+        if (now - lastPoll >= (focused ? 250 : 1000)) {
+          rowsSource.refresh();
+          lastPoll = now;
+        }
+        if (panel.needsRedraw(theme, width, dock.height)) tui.requestRender();
+      }, 50);
+      return {
+        setFocused: value => {
+          focused = value;
+          if (value) { rowsSource.refresh(); lastPoll = performance.now(); }
+          panel.setFocused(value);
+        },
+        render: (colors, width, height) => panel.render(colors, width, height),
+        handleInput: data => panel.handleInput(data),
+        pointer: (x, y, wheel) => panel.pointer(x, y, wheel),
+        invalidate: () => panel.invalidate(),
+        dispose: () => { clearInterval(timer); panel.dispose(); mounted = undefined; },
+      };
+    });
   }
 
   // ── actions ─────────────────────────────────────────────────────────────────
-  const focusPane = (row: SessionRow) => {
-    if (!row.pane) throw new Error("This session is not in tmux.");
-    focusTmuxPane(row.pane, runTmux);
-  };
-
-  const RESTORE_SESSION = "pi-sessions";
-
   // A cached path can be reused, or reopened between the last poll and a keypress.
   const checkClosed = (row: SessionRow) => {
     if (!row.sessionFile || !row.sessionId || sessionFileId(row.sessionFile) !== row.sessionId) {
@@ -267,36 +336,16 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  // Restores get a separate tmux session; never replace the current Pi session.
-  const restore = (row: SessionRow) => {
-    if (!row.sessionFile) throw new Error("This session has no file to reopen.");
-    if (!process.env.TMUX) throw new Error("Reopening needs tmux.");
-    checkClosed(row);
-
-    const name = row.name.replace(/[^\p{L}\p{N} ._\-/]/gu, "").trim().slice(0, 40) || "session";
-    const command = [process.execPath, process.argv[1]!, "--session", row.sessionFile];
-
-    let exists = false;
-    try { runTmux(["has-session", "-t", "=" + RESTORE_SESSION]); exists = true; } catch { /* Create it below. */ }
-    const pane = runTmux(
-      exists
-        ? ["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", `${RESTORE_SESSION}:`, "-n", name, "-c", row.cwd, ...command]
-        : ["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", RESTORE_SESSION, "-n", name, "-c", row.cwd, ...command],
-    ).trim();
-
-    if (pane === "") throw new Error("tmux did not create a window.");
-    runTmux(["select-window", "-t", pane]);
-    runTmux(["select-pane", "-t", pane]);
-
-    try {
-      runTmux(["switch-client", "-t", RESTORE_SESSION]);
-    } catch {
-      // Detached: the session exists, it just cannot be shown right now.
-    }
-  };
-
   /** Working rows: send Escape, which is what the user would press. */
   const interrupt = (row: SessionRow) => {
+    if (row.sideOnly) {
+      if (row.current && ctx && side?.busy) return showSide(ctx);
+      throw new Error("Only Side is working. Open it and use Ctrl+C to stop.");
+    }
+    if (row.current) {
+      if (mainBusy && ctx) ctx.abort();
+      return;
+    }
     if (!row.pane) throw new Error("This session is not in tmux, so it cannot be interrupted.");
     runTmux(["send-keys", "-t", row.pane, "Escape"]);
   };
@@ -369,31 +418,54 @@ export default function (pi: ExtensionAPI) {
   };
 
   // ── wiring ──────────────────────────────────────────────────────────────────
+  pi.registerCommand("side", {
+    description: "Ask a separate follow-up in the right sidebar without interrupting Main",
+    handler: async (args, context) => showSide(context, args),
+  });
+  pi.registerShortcut?.("ctrl+alt+b", {
+    description: "Focus Side or return to Main",
+    handler: context => dock.focusedEdge === "right" ? dock.chat() : showSide(context),
+  });
   pi.registerCommand("sessions", {
     description: "Manage every running and closed pi session",
-    handler: async (_args, commandContext) => openPanel(commandContext),
+    handler: async (_args, commandContext) => showPanel(commandContext, !incoming),
   });
 
   pi.on("session_start", (event, context) => {
     maybeName.cancel();
     scanController = new AbortController();
     ctx = context;
-    setState("idle");
+    self.cwd = context.cwd ?? process.cwd();
+    mainBusy = false;
+    syncActivity(true);
     openExitControl();
     // Naming must not delay startup.
     void maybeName(context);
 
     if (context.mode !== "tui") return;
+    process.off("pi-session-panel:resume", resumePanel);
+    process.on("pi-session-panel:resume", resumePanel);
     const GestureEditor = createGestureEditor({
-      onGesture: () => void openPanel(context),
-      isBlocked: () => panelOpen,
+      // Only command handlers receive switchSession. Use the same route as /sessions.
+      onGesture: (editor, edge) => {
+        if (dock.has(edge)) dock.focus(edge);
+        else if (edge === "right") showSide(context);
+        else editor.onSubmit?.("/sessions");
+      },
+      panelFocused: () => Boolean(dock.focusedEdge),
     });
     context.ui.setEditorComponent((tui, theme, keybindings) => new GestureEditor(tui, theme, keybindings) as any);
   });
 
   // Cancel before navigation can replace the naming context.
-  pi.on("session_before_switch", () => { maybeName.cancel(); });
-  pi.on("session_before_fork", () => { maybeName.cancel(); });
+  const beforeReplace = async () => {
+    maybeName.cancel();
+    if (keepSide() && ctx?.hasUI && !await ctx.ui.confirm("Discard Side chat?", "Replacing Main will close this in-memory conversation.")) {
+      return { cancel: true };
+    }
+  };
+  pi.on("session_before_switch", beforeReplace);
+  pi.on("session_before_fork", beforeReplace);
   pi.on("session_before_tree", () => { maybeName.cancel(); });
   pi.on("session_tree", (_event, context) => {
     maybeName.cancel();
@@ -407,10 +479,16 @@ export default function (pi: ExtensionAPI) {
     void maybeName(context, event.prompt);
   });
 
-  pi.on("agent_start", () => setState("working"));
-  pi.on("agent_settled", () => setState("idle"));
+  pi.on("agent_start", () => { mainBusy = true; syncActivity(true); });
+  pi.on("agent_settled", () => { mainBusy = false; syncActivity(true); });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", event => {
+    if (event?.reason === "quit" && self.pane && !process.env.PI_SUBAGENT_TREE) {
+      try { returnToSource(self.pane, runTmux); } catch { /* Detached or origin already closed. */ }
+    }
+    dock.dispose();
+    discardSide();
+    process.off("pi-session-panel:resume", resumePanel);
     closeExitControl();
     scanController.abort();
     maybeName.cancel();

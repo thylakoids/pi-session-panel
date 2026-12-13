@@ -89,7 +89,7 @@ test("real Pi TUI renames inline and exits Idle targets; reload and stale/busy c
   ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
   command(host.pane, "/sessions");
   await until(() => capture(host.pane).includes("Sessions") && capture(host.pane).includes("E2E target"), "real production panel must display the target");
-  await until(() => capture(host.pane).includes("40 closed"), "history scan must index the live target before X");
+  await until(() => capture(host.pane).includes("Closed 40"), "history scan must index the live target before X");
   tmux(["send-keys", "-t", host.pane, "Home"]);
   await until(() => /❯\s+○\s+E2E target/.test(capture(host.pane)), "the selected Idle row must be the fixture target");
   // Rename uses the selected list row; editing never replaces the session list.
@@ -125,7 +125,7 @@ test("real Pi TUI renames inline and exits Idle targets; reload and stale/busy c
   assert.ok(events("target").some(event => event.event === "session_shutdown"));
   await until(() => /Closed[\s\S]*· E2E target/.test(capture(host.pane)), "the exited target must be visible in Closed without R");
   const afterExit = capture(host.pane).split("\n");
-  assert.match(afterExit[afterExit.findIndex(line => line.includes("Closed")) + 1]!, /· E2E target/, "the exited target must be the first Closed row");
+  assert.match(afterExit[afterExit.findIndex(line => line.trimStart().startsWith("Closed  ")) + 1]!, /· E2E target/, "the exited target must be the first Closed row");
   writeFileSync(join(dir, "panel-after-x.txt"), capture(host.pane));
 
   const busy = await launch("busy");

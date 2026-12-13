@@ -11,6 +11,7 @@ export interface SessionRow {
   /** Target-owned exit channel, available after loading the updated extension. */
   exitControl?: ExitControl;
   state: SessionState;
+  sideOnly?: boolean;
   /** The panel's host session, independent of the keyboard selection. */
   current?: boolean;
   /** Display name, already resolved the way `pi -r` resolves it. */
@@ -34,7 +35,7 @@ export interface SessionRow {
 export function sameRows(a: readonly SessionRow[], b: readonly SessionRow[]): boolean {
   return a.length === b.length && a.every((r, i) => {
     const p = b[i]!;
-    return r === p || (r.key === p.key && r.state === p.state && r.name === p.name && r.cwd === p.cwd &&
+    return r === p || (r.key === p.key && r.state === p.state && r.sideOnly === p.sideOnly && r.name === p.name && r.cwd === p.cwd &&
       r.updatedAt === p.updatedAt && r.workingSince === p.workingSince && r.current === p.current &&
       r.searchText === p.searchText && r.sessionId === p.sessionId && r.sessionFile === p.sessionFile &&
       r.pane === p.pane && r.processIdentity === p.processIdentity &&

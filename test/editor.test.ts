@@ -4,15 +4,15 @@ import { matchesKey } from "@earendil-works/pi-tui";
 import { createGestureEditor } from "../extension/editor.ts";
 
 function editor() {
-  const state = { opened: 0, blocked: false, leftMovesCaret: true };
+  const state = { opened: 0, last: "", blocked: false, leftMovesCaret: true };
   const GestureEditor = createGestureEditor({
-    onGesture: () => { state.opened++; },
+    onGesture: (_, edge) => { state.opened++; state.last = edge; },
     isBlocked: () => state.blocked,
   });
   const instance = new GestureEditor(
     { requestRender() {}, terminal: { rows: 24, columns: 80 } } as any,
     { borderColor: (text: string) => text, selectList: {} } as any,
-    { matches: (data: string, action: string) => action === "tui.editor.cursorLeft" && state.leftMovesCaret && matchesKey(data, "left") } as any,
+    { matches: (data: string, action: string) => action === "tui.editor.cursorRight" ? matchesKey(data, "right") : action === "tui.editor.cursorLeft" && state.leftMovesCaret && matchesKey(data, "left") } as any,
   );
   instance.focused = true;
   return { instance, state };
@@ -56,4 +56,19 @@ test("a left key inside a pending paste does not open the panel", () => {
   instance.handleInput("\x1b[D");
   instance.handleInput("\x1b[201~");
   assert.equal(state.opened, 0);
+});
+
+
+test("empty right opens Side; draft, paste, and held keys keep editor ownership", () => {
+  const { instance, state } = editor();
+  instance.handleInput("\x1b[C");
+  assert.equal(state.last, "right");
+  instance.handleInput("\x1b[1;1:2C");
+  instance.setText("draft");
+  instance.handleInput("\x1b[C");
+  instance.setText("");
+  instance.handleInput("\x1b[200~");
+  instance.handleInput("\x1b[C");
+  instance.handleInput("\x1b[201~");
+  assert.equal(state.opened, 1);
 });

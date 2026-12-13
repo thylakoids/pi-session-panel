@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import extension from "../extension/index.ts";
+import { shortCwd } from "../extension/format.ts";
+import { sidebarWidth } from "../extension/sidebar.ts";
 import { SessionsPanel } from "../extension/panel.ts";
 import { insertClosed, scanClosed } from "../extension/closed.ts";
 import { readClosedCache, writeClosedCache } from "../extension/closed-cache.ts";
@@ -160,7 +162,7 @@ test("custom session directories ignore the global cache and closing clears the 
   const first = component.render(100);
   component.invalidate();
   assert.notEqual(component.render(100), first);
-  component.handleInput("q");
+  component.handleInput("\x1b");
   await opened;
   assert.equal(clear.mock.calls[0]!.arguments[0], timer);
 });
@@ -207,4 +209,69 @@ test("inline rename follows its session file into Closed and never saves to a re
   assert.equal(focused, 0, "Enter from the abandoned edit must not open a different session");
   assert.equal(view.isEditingText(), false);
   assert.match(view.errorText()!, /no longer in the list/);
+});
+
+
+test("wheel browsing never retargets a keyboard action; reveal before acting", async () => {
+  const rows = Array.from({ length: 20 }, (_, i) => ({ ...row("Task " + i), state: "idle" as const }));
+  const exits: string[] = [];
+  const view = new SessionsPanel({ rows: () => rows, close: noop, actions: { ...actions,
+    exit: target => { exits.push(target.key); },
+  } });
+  const screen = () => view.render(theme, 36, 14).join("\n");
+  assert.match(screen(), /❯ ○ Task 0/);
+  view.setFocused(false);
+  await view.pointer(5, 5, 10);
+  assert.doesNotMatch(screen(), /Task 0|❯/);
+  view.setFocused(true);
+  assert.equal(view.selectedKey(), "Task 0");
+  await view.handleInput("x");
+  await view.handleInput("x"); // before the next paint
+  assert.deepEqual(exits, []);
+  assert.match(screen(), /❯ ○ Task 0/);
+  await view.handleInput("x");
+  assert.deepEqual(exits, ["Task 0"]);
+});
+
+test("search ranks within sections and cancel restores a scrolled viewport", async () => {
+  const rows = [row("late"), row("early"), ...Array.from({ length: 20 }, (_, i) => row("Task " + i))];
+  rows[0]!.searchText = "long prefix needle";
+  rows[1]!.searchText = "needle";
+  rows.push({ ...row("working"), state: "working", searchText: "longest prefix needle" });
+  const view = panel(rows);
+  const screen = () => view.render(theme, 36, 16).join("\n");
+  screen();
+  await view.pointer(8, 4, 9);
+  const before = screen();
+  await view.handleInput("/");
+  await view.handleInput('"needle"');
+  assert.deepEqual(view.nodes().flatMap(node => node.row ? [node.id] : []), ["working", "early", "late"]);
+  await view.handleInput("\x1b");
+  assert.equal(screen(), before);
+});
+
+test("clickable tabs use drawn columns, and stale row clicks never open replacement files", async () => {
+  const rows = [{ ...row("Live target"), state: "idle" as const }, { ...row("Closed target"), sessionId: "old" }];
+  const calls: string[] = [];
+  const view = new SessionsPanel({ rows: () => rows, close: noop,
+    actions: { ...actions, reopen: selected => { calls.push(selected.key); } } });
+  const screen = () => view.render(theme, 36, 16);
+  await view.pointer(screen()[1]!.indexOf("Closed"), 1);
+  const lines = screen();
+  assert.doesNotMatch(lines.join("\n"), /Live target/);
+  const y = lines.findIndex(line => line.includes("Closed target"));
+  rows[1]!.sessionId = "new";
+  await view.pointer(5, y);
+  assert.deepEqual(calls, []);
+  screen();
+  await view.pointer(5, y);
+  assert.deepEqual(calls, ["Closed target"]);
+});
+
+test("narrow terminals use one pane and paths keep complete project names", () => {
+  assert.equal(sidebarWidth(85, 52), 85);
+  assert.equal(sidebarWidth(86, 52), 38);
+  assert.equal(sidebarWidth(140, 52), 52);
+  assert.equal(shortCwd("/long/parent/research/quant", 17), "/…/research/quant");
+  assert.equal(shortCwd("/long/parent/量化研究", 8), "量化研究");
 });

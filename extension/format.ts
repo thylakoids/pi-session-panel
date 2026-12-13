@@ -1,3 +1,5 @@
+import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
+
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
@@ -22,10 +24,22 @@ export function formatAge(updatedAt: number, at = Date.now()): string {
   return `${Math.floor(delta / DAY)}d`;
 }
 
-/** Shorten a cwd to its last segment, keeping a leading ~ for the home directory. */
-export function shortCwd(cwd: string): string {
-  const home = process.env.HOME ?? "";
-  const display = home && cwd.startsWith(home) ? "~" + cwd.slice(home.length) : cwd;
-  const parts = display.split("/").filter(Boolean);
-  return parts.length <= 1 ? display : parts.at(-1)!;
+/** Keep the project name visible when the parent path does not fit. */
+export function shortCwd(cwd: string, width: number): string {
+  const home = process.env.HOME;
+  const path = home && (cwd === home || cwd.startsWith(home + "/")) ? "~" + cwd.slice(home.length) : cwd;
+  const size = visibleWidth(path);
+  if (size <= width) return path;
+  const parts = path.split("/");
+  let tail = parts.pop()!;
+  const root = parts.shift() ?? "";
+  const prefix = root + "/…/";
+  if (visibleWidth(prefix + tail) > width) {
+    if (visibleWidth(tail) <= width) return tail;
+    return "…" + sliceByColumn(path, size - width + 1, width - 1, true);
+  }
+  while (parts.length && visibleWidth(prefix + parts.at(-1) + "/" + tail) <= width) {
+    tail = parts.pop() + "/" + tail;
+  }
+  return prefix + tail;
 }

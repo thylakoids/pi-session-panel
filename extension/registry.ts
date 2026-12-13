@@ -13,6 +13,7 @@ export interface RegistryRecord {
   name?: string;
   cwd: string;
   state: "working" | "idle";
+  sideOnly?: boolean;
   workingSince?: number;
   updatedAt: number;
   pane?: string;
@@ -35,6 +36,7 @@ export function readRecord(dir: string, pid: number): RegistryRecord | undefined
     for (const key of ["name", "sessionFile", "pane", "processIdentity"]) {
       if (record[key] !== undefined && typeof record[key] !== "string") return undefined;
     }
+    if (record.sideOnly !== undefined && typeof record.sideOnly !== "boolean") return undefined;
     if (record.workingSince !== undefined && !Number.isFinite(record.workingSince)) return undefined;
     if (record.exitControl !== undefined && (typeof record.exitControl?.endpoint !== "string" || typeof record.exitControl?.token !== "string")) return undefined;
     return record;

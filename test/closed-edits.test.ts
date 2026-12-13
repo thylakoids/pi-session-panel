@@ -46,10 +46,24 @@ async function harness(t: TestContext, named = true) {
   const hooks = new Map<string, Function>();
   let command!: Function, component: any, finish!: () => void;
   extension({ on: (event: string, handler: Function) => hooks.set(event, handler), registerCommand: (_: string, options: any) => { command = options.handler; } } as any);
-  const opened = command("", { mode: "tui", sessionManager: { getSessionDir: () => dir, usesDefaultSessionDir: () => false },
+  const resumed: string[] = [];
+  const handoff: string[] = [];
+  const tui = {
+    terminal: { rows: 30, columns: 150 }, requestRender() {},
+    showOverlay(component: any, options: any) {
+      handoff.push(options.nonCapturing && !component.handleInput ? component.render().join("\n") : "interactive");
+      return { hide: () => handoff.push("hidden") };
+    },
+  };
+  const opened = command("", { isIdle: () => true, hasPendingMessages: () => false,
+    switchSession: async (path: string) => {
+      component.dispose(); // Pi resets old extension UI before binding its replacement.
+      await tick();
+      resumed.push(path);
+    }, mode: "tui", sessionManager: { getSessionDir: () => dir, usesDefaultSessionDir: () => false },
     ui: { custom: (factory: Function) => new Promise(resolve => {
       finish = () => { component.dispose(); resolve(); };
-      component = factory({ terminal: { rows: 30 }, requestRender() {} }, theme, {}, finish);
+      component = factory(tui, theme, {}, finish);
     }) },
   });
   t.after(async () => {
@@ -62,11 +76,22 @@ async function harness(t: TestContext, named = true) {
   });
   const screen = () => component.render(110).join("\n");
   screen(); await captured.promise;
-  return { dir, file, screen, release: release.resolve, input: (data: string) => component.handleInput(data),
+  return { dir, file, screen, resumed, handoff, release: release.resolve, input: (data: string) => component.handleInput(data),
     async scanFinished() { await until(() => Boolean(readClosedCache(cache)?.savedAt)); },
     cache: () => readClosedCache(cache),
   };
 }
+
+test("opening history resumes the selected file in the current Pi", async t => {
+  const h = await harness(t);
+  const frame = h.screen();
+  h.input("\r");
+  assert.deepEqual(h.handoff, [frame], "a non-interactive copy holds the last frame while switching");
+  await until(() => h.resumed.length > 0);
+  assert.deepEqual(h.handoff, [frame, "hidden"], "release even if no replacement panel was installed");
+  assert.deepEqual(h.resumed, [h.file]);
+  h.release(); await h.scanFinished();
+});
 
 test("a cached history rename survives an older background scan and updates search immediately", async t => {
   const h = await harness(t);
@@ -88,7 +113,7 @@ test("deletion during a background scan cannot resurrect the cached row", async 
   h.input("x"); await tick(); h.input("x");
   await until(() => !existsSync(h.file) && h.screen().includes("No sessions"));
   h.release(); await h.scanFinished();
-  assert.match(h.screen(), /0 live · 0 closed/);
+  assert.match(h.screen(), /Live 0 +Closed 0/);
   assert.equal(h.cache()!.rows.length, 0);
   assert.doesNotMatch(h.screen(), /Stale title/);
 });
