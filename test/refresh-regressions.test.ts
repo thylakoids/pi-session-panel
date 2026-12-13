@@ -162,7 +162,7 @@ test("custom session directories ignore the global cache and closing clears the 
   const first = component.render(100);
   component.invalidate();
   assert.notEqual(component.render(100), first);
-  component.handleInput("\x1b");
+  component.handleInput("q");
   await opened;
   assert.equal(clear.mock.calls[0]!.arguments[0], timer);
 });

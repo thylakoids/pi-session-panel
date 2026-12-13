@@ -48,10 +48,10 @@ export function sideTools(active: string[]) {
   return ["read", "grep", "find", "ls"].filter(name => active.includes(name));
 }
 
-async function createSide(ctx: ExtensionContext, tools: string[]) {
+async function createSide(ctx: ExtensionContext, tools: string[], snapshot?: SessionEntry[]) {
   const { cwd, model, thinkingLevel, sessionManager: parent } = ctx;
   if (!model) throw new Error("Select a model in Main first.");
-  const manager = SessionManager.inMemory(cwd, {}, sideHistory(parent.getBranch()));
+  const manager = SessionManager.inMemory(cwd, {}, snapshot ?? sideHistory(parent.getBranch()));
   manager.appendCustomMessageEntry("side-boundary", BOUNDARY, false);
   const agentDir = getAgentDir();
   const modelRuntime = await ModelRuntime.create({
@@ -82,11 +82,14 @@ export class SideThread {
   private allowed: string[] = [];
   private readonly activeTools: () => string[];
   private readonly changed: () => void;
-  constructor(activeTools: () => string[], changed: () => void) {
+  private snapshot?: SessionEntry[];
+  constructor(activeTools: () => string[], changed: () => void, snapshot?: SessionEntry[]) {
+    this.snapshot = snapshot;
     this.activeTools = activeTools;
     this.changed = changed;
   }
 
+  get hasContext() { return Boolean(this.snapshot || this.lines.length); }
   get busy() { return this.request !== undefined; }
   get model() { return this.session?.model?.id; }
   get thinking() { return this.session?.thinkingLevel; }
@@ -99,8 +102,9 @@ export class SideThread {
     try {
       const tools = sideTools(this.activeTools());
       if (!this.session) {
-        const session = await createSide(ctx, tools);
+        const session = await createSide(ctx, tools, this.snapshot);
         if (this.ended || request.signal.aborted) { session.dispose(); return; }
+        this.snapshot = undefined;
         this.session = session;
         this.allowed = tools;
         session.subscribe(event => this.onEvent(event));
@@ -146,6 +150,7 @@ export class SideThread {
     this.request?.abort();
     this.session?.dispose();
     this.session = undefined;
+    this.snapshot = undefined;
     this.lines.length = 0;
   }
 }

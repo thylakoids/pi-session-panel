@@ -1,6 +1,7 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, isKeyRepeat, matchesKey, stripTerminalSequences, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { active, type Agents, type AgentRow } from "./agents.ts";
+import { isFocusToggle } from "./editor.ts";
 import { ConversationView } from "./conversation.ts";
 import { formatElapsed } from "./format.ts";
 import { spinnerGlyphAt } from "./panel.ts";
@@ -20,7 +21,7 @@ export class RightPanel {
   private readonly agents: Agents;
   private readonly main: () => void;
   private readonly changed: () => void;
-  private readonly clear: () => SideThread;
+  private readonly clear: () => void;
   private readonly createView: (submit: (s: string) => void) => ConversationView;
   private sideView: ConversationView;
   private readonly drafts = new Map<string, ConversationView>();
@@ -46,7 +47,7 @@ export class RightPanel {
   private readonly ctx: ExtensionContext;
 
   constructor(tui: TUI, theme: Theme, ctx: ExtensionContext, side: SideThread, agents: Agents,
-    main: () => void, changed: () => void, clear: () => SideThread) {
+    main: () => void, changed: () => void, clear: () => void) {
     this.ctx = ctx;
     this.side = side;
     this.agents = agents;
@@ -57,6 +58,13 @@ export class RightPanel {
     this.sideView = this.createView(text => void this.side.ask(ctx, text));
   }
 
+  resetSide(thread: SideThread) {
+    this.side = thread;
+    this.sideView = this.createView(text => void thread.ask(this.ctx, text));
+    this.pastedTo = undefined;
+    this.confirm = undefined;
+  }
+  get hasSideDraft() { return this.sideView.hasDraft; }
   get hasDraft() {
     return this.sideView.hasDraft || [...this.answers.values(), ...this.drafts.values()].some(d => d.hasDraft);
   }
@@ -204,8 +212,7 @@ export class RightPanel {
   private discard() {
     if (this.confirm !== "side") { this.confirm = "side"; return; }
     this.confirm = undefined;
-    this.side = this.clear();
-    this.sideView = this.createView(text => void this.side.ask(this.ctx, text));
+    this.clear();
     this.close?.();
   }
   private move(delta: number) {
@@ -250,12 +257,17 @@ export class RightPanel {
     }
     const row = this.row;
     if (isKeyRepeat(data) && (matchesKey(data, "tab") || matchesKey(data, "return"))) return;
+    if (isFocusToggle(data)) { if (!isKeyRepeat(data)) this.main(); return; }
     if (matchesKey(data, "escape")) {
       if (isKeyRepeat(data)) return;
       if (this.confirm) this.confirm = undefined;
       else if (this.tab === "agents" && this.replying) this.replying = undefined;
-      else if (this.tab === "agents" && this.detail) this.detail = false;
-      else this.close?.();
+      else if (this.tab === "side" && this.side.busy) this.side.stop();
+      return;
+    }
+    if (this.tab === "agents" && this.detail && !this.replying && matchesKey(data, "shift+tab")) {
+      this.confirm = undefined;
+      this.detail = false;
       return;
     }
     if (matchesKey(data, "tab") && this.agents.feed && !this.replying && (!this.editing || !view?.hasDraft)) {
@@ -363,14 +375,15 @@ export class RightPanel {
       }
       hint = this.confirm && this.confirm === row?.id ? "Stop agent? Ctrl+C again · Esc cancel"
         : this.sending ? "Sending…" : reply ? "Enter reply · Ctrl+D decline"
-        : row?.readOnly ? "Read-only history · Esc back" : q ? "Enter to answer · Esc back" : !row ? "Tab side · Esc hide"
+        : !row ? "Tab side · Ctrl+/ main" : q ? (this.detail ? "Enter to answer · ⇧Tab list" : "Enter to answer · ↑↓ select")
         : !this.detail ? "↑↓ select · Enter chat · Tab side"
+        : row.readOnly ? "Read-only history · ⇧Tab list"
         : row.state === "interrupted" ? "Enter resumes interrupted agent"
-        : active(row) ? "Enter steer · Ctrl+C stop · Esc list" : "Enter resume · Esc list";
+        : active(row) ? "Enter steer · Ctrl+C stop · ⇧Tab list" : "Enter resume · ⇧Tab list";
     } else {
       hint = this.confirm === "side" ? "Discard? Ctrl+D / × · Esc cancel"
-        : this.side.busy ? (this.focused ? "Working…  Ctrl+C stop" : "Working…  /side")
-        : this.focused ? "← main  Esc hide  Ctrl+D clear" : "/side";
+        : this.side.busy ? (this.focused ? "Working…  Esc stop · Ctrl+/ main" : "Working…  Ctrl+/ side")
+        : this.focused ? "Ctrl+/ main · Ctrl+D clear" : "Ctrl+/ side";
       info = [this.side.model ?? this.ctx.model?.id, this.side.thinking ?? this.ctx.thinkingLevel].filter(Boolean).join(" · ");
     }
     const room = height - lines.length - 2;

@@ -59,10 +59,12 @@ test("switching tasks keeps drafts separate and stale approvals cannot answer a 
   const { panel, agents, render, calls } = mount();
   t.after(() => panel.dispose());
   const key = (k: string) => panel.handleInput(k);
-  key("\r"); key("draft-alpha"); key("\x1b"); key("j"); key("\r"); key("draft-beta");
+  key("\r"); key("draft-alpha"); key("\x1b");
+  assert.match(render(), /draft-alpha/);
+  key("\x1b[Z"); key("j"); key("\r"); key("draft-beta");
   assert.match(render(), /draft-beta/);
   assert.doesNotMatch(render(), /draft-alpha/);
-  key("\x1b"); key("k"); key("\r");
+  key("\x1b[Z"); key("k"); key("\r");
   assert.match(render(), /draft-alpha/);
   const alpha = agents.rows[0]!;
   alpha.question = { id: "q1", method: "confirm", title: "Confirm?" };

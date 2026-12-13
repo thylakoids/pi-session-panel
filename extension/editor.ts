@@ -1,8 +1,12 @@
-/** Empty-input Sessions shortcut; all other editor behavior passes through. */
+/** Workspace shortcuts scoped to the focused composer. */
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, isKeyRepeat, matchesKey } from "@earendil-works/pi-tui";
 
+// Legacy terminals encode Ctrl+/ as US, the same byte as Ctrl+_.
+export const isFocusToggle = (data: string) => data === "\x1f" || matchesKey(data, "ctrl+/");
+
 export interface GestureHandlers {
+  focusRight?: () => boolean;
   /** Called when the gesture fires. */
   onGesture: (editor: CustomEditor) => void;
   /** True while something else owns the screen; the gesture is suppressed. */
@@ -30,11 +34,13 @@ export function createGestureEditor(handlers: GestureHandlers) {
     handleInput(data: string): void {
       const paste = this.pasting || data.includes("\x1b[200~");
       this.pasting = paste && !data.includes("\x1b[201~");
-      if (!paste && !isKeyRelease(data) && !isKeyRepeat(data) && this.focused && !handlers.isBlocked?.()
-        && this.getText() === "" && !this.isShowingAutocomplete()
-        && matchesKey(data, "left") && this.gestureBindings.matches(data, "tui.editor.cursorLeft")) {
-        handlers.onGesture(this);
-        return;
+      if (!paste && !isKeyRelease(data) && this.focused && !handlers.isBlocked?.() && !this.isShowingAutocomplete()) {
+        if (isFocusToggle(data) && !isKeyRepeat(data) && handlers.focusRight?.()) return;
+        if (!isKeyRepeat(data) && this.getText() === "" && matchesKey(data, "left")
+          && this.gestureBindings.matches(data, "tui.editor.cursorLeft")) {
+          handlers.onGesture(this);
+          return;
+        }
       }
       super.handleInput(data);
     }

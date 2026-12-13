@@ -712,7 +712,7 @@ test("pasted key names remain text in rename", async () => {
   assert.deepEqual(renamed, ["areturnleft"]);
 });
 
-test("the panel dispatches left itself and help consumes it", async () => {
+test("only q hides the list and returns to Main", async () => {
   const { instance, calls } = panel(() => [row()]);
   await instance.handleInput("\x1b[1;1:2D");
   assert.deepEqual(calls, [], "holding the opening key must not immediately close the panel");
@@ -721,10 +721,23 @@ test("the panel dispatches left itself and help consumes it", async () => {
   await instance.handleInput("\x1b[D");
   assert.deepEqual(calls, [], "left closes help first");
   await instance.handleInput("\x1b[D");
-  await instance.handleInput("q");
-  assert.deepEqual(calls, [], "left and q keep the sidebar open");
   await instance.handleInput("\x1b");
+  await instance.handleInput("\x1b[113;1:2u");
+  assert.deepEqual(calls, [], "left, Escape and repeated q leave Sessions open");
+  await instance.handleInput("q");
   assert.deepEqual(calls, ["close"]);
+});
+
+test("q edits text in search and rename without closing Sessions", async () => {
+  const { instance, calls } = panel(() => [row({ name: "alpha" })]);
+  for (const command of ["/", "r"]) {
+    await instance.handleInput(command);
+    await instance.handleInput("q");
+    assert.ok(instance.isEditingText());
+    assert.match(instance.render(theme, 80, 12).join("\n"), /q/);
+    await instance.handleInput("\x1b");
+  }
+  assert.deepEqual(calls, []);
 });
 
 test("the hint row says what the keys do in the current mode", () => {
@@ -733,6 +746,7 @@ test("the hint row says what the keys do in the current mode", () => {
   const normal = instance.render(theme, 120, 24).join("\n");
   assert.match(normal, /enter open/);
   assert.match(normal, /→ chat/);
+  assert.match(normal, /q hide/);
   assert.match(normal, /\? keys/, "complete actions remain available in help");
   instance.handleInput("/");
   const searching = instance.render(theme, 120, 24).join("\n");

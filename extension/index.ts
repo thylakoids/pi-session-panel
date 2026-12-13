@@ -8,7 +8,7 @@ import { createGestureEditor } from "./editor.ts";
 import { WorkspaceLayout } from "./sidebar.ts";
 import { RightPanel, type Tab } from "./right.ts";
 import { Agents, summary } from "./agents.ts";
-import { SideThread } from "./side.ts";
+import { sideHistory, SideThread } from "./side.ts";
 import { SessionsPanel } from "./panel.ts";
 import { discardEmptySession, closedScanDir, insertClosed, scanClosed, sessionFileId, type ClosedIndex } from "./closed.ts";
 import { readClosedCache, writeClosedCache, type CachedClosedRow } from "./closed-cache.ts";
@@ -194,7 +194,7 @@ export default function (pi: ExtensionAPI) {
   let right: RightPanel | undefined;
   let side: SideThread | undefined;
   let status = "";
-  const keepWorkspace = () => Boolean(agents.busy || side?.busy || side?.lines.length || right?.hasDraft);
+  const keepWorkspace = () => Boolean(agents.busy || side?.busy || side?.hasContext || right?.hasDraft);
   const canReplace = (context: ExtensionContext) => !mainBusy && !keepWorkspace() && context.isIdle()
     && !context.hasPendingMessages?.() && !context.ui.getEditorText?.();
   const refreshRight = () => {
@@ -205,38 +205,50 @@ export default function (pi: ExtensionAPI) {
     }
     dock.redraw();
   };
-  function newSide() {
+  function newSide(snapshot?: ReturnType<typeof sideHistory>) {
     return new SideThread(() => pi.getActiveTools(), () => {
       syncActivity();
       if (right?.visible && right.tab === "side") dock.redraw();
-    });
+    }, snapshot);
+  }
+  function replaceSide(snapshot?: ReturnType<typeof sideHistory>) {
+    side?.dispose();
+    side = newSide(snapshot);
+    right?.resetSide(side);
+    syncActivity();
   }
   function showRight(context: ExtensionContext, tab: Tab, name?: string) {
     if (context.mode !== "tui") return;
     const thread = side ??= newSide();
     if (dock.has("right")) right?.show(tab, name);
     void dock.open(context, "right", true, (tui, theme, close) => {
-      right ??= new RightPanel(tui, theme, context, thread, agents, dock.chat, refreshRight, () => {
-        side?.dispose();
-        side = newSide();
-        syncActivity();
-        return side;
-      });
+      right ??= new RightPanel(tui, theme, context, thread, agents, dock.chat, refreshRight, replaceSide);
       right.mount(close);
       right.show(tab, name);
       return right;
     }).catch(error => context.ui.notify(String(error), "error"));
     return thread;
   }
-  function showSide(context: ExtensionContext, text = "") {
+  async function showSide(context: ExtensionContext, text = "") {
+    if (context.mode !== "tui") return;
+    text = text.trim();
+    if (/^new(?:\s|$)/.test(text)) {
+      if ((side?.lines.length || right?.hasSideDraft || side?.busy) &&
+          !await context.ui.confirm("Start a new Side?", "Discard the current Side chat and draft, and stop any Side generation?")) return;
+      // Capture the exact fork point even if the first question comes much later.
+      // Validate before releasing the old conversation.
+      const snapshot = sideHistory(context.sessionManager.getBranch());
+      replaceSide(snapshot);
+      text = text.slice(3).trim();
+    }
     const thread = showRight(context, "side");
-    if (!thread || !text.trim()) return;
+    if (!thread || !text) return;
     if (thread.busy) {
       context.ui.setEditorText("/side " + text);
       context.ui.notify("Side is busy. Kept your question in Main.", "warning");
       return;
     }
-    void thread.ask(context, text.trim());
+    void thread.ask(context, text);
   }
 
   // Pi replaces the entire extension instance on resume. Only the new instance
@@ -444,7 +456,7 @@ export default function (pi: ExtensionAPI) {
 
   // ── wiring ──────────────────────────────────────────────────────────────────
   pi.registerCommand("side", {
-    description: "Ask a separate follow-up in the right sidebar without interrupting Main",
+    description: "Open Side or ask a question. /side new [question] branches from the latest Main.",
     handler: async (args, context) => showSide(context, args),
   });
   pi.registerCommand("sessions", {
@@ -476,6 +488,11 @@ export default function (pi: ExtensionAPI) {
       onGesture: editor => {
         if (dock.has("left")) dock.focus("left");
         else editor.onSubmit?.("/sessions");
+      },
+      focusRight: () => {
+        if (!dock.has("right")) return false;
+        dock.focus("right");
+        return true;
       },
       panelFocused: () => Boolean(dock.focusedEdge),
     });

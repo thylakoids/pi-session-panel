@@ -117,7 +117,7 @@ test("production editing and rendering perform no registry scans between poll ti
   poll();
   assert.equal(scans, initialScans + 1);
   assert.match(component.render(100).join("\n"), /Updated target/);
-  component.handleInput("\x1b");
+  component.handleInput("q");
   await opened;
 });
 

@@ -333,9 +333,8 @@ export class SessionsPanel {
       }, false),
       command(["?"], "keys", () => { this.help = true; this.helpScroll = 0; }, 20),
       command(["right"], "chat", () => this.options.focusChat?.(), 25),
-      command(["escape"], this.query ? "clear filter" : "close", data => {
-        if (!isKeyRepeat(data)) this.query ? clearSearch() : this.options.close();
-      }, 28),
+      command(["q"], "hide", data => { if (!isKeyRepeat(data)) this.options.close(); }, 24),
+      ...(this.query ? [command(["escape"], "clear filter", clearSearch, 28)] : []),
     ];
   }
 
