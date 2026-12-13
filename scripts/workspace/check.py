@@ -152,6 +152,11 @@ def tm(*args):
     ).strip()
 
 
+def click(x, y):
+    seq = f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"
+    tm("send-keys", "-H", *[f"{b:02x}" for b in seq.encode()])
+
+
 def screen():
     return tm("capture-pane", "-p")
 
@@ -186,7 +191,7 @@ try:
         str(root.parents[2] / "pi-interactive-subagents/pi-extension/subagents/index.ts"),
     )
     wait(lambda s: "auto" in s)
-    tm("send-keys", "MAIN_HELD", "Enter")
+    tm("send-keys", "Right", "MAIN_HELD", "Enter")
     assert held.wait(4)
     tm("send-keys", "/sessions", "Enter")
     wait(lambda s: "Sessions" in s and "tab filter" in s)
@@ -209,16 +214,16 @@ try:
     tm("send-keys", "Escape")
     wait(lambda s: "Side chat" not in s and "Sessions" in s)
     gates["SIDE"].set()
-    tm("send-keys", "Right")
+    tm("send-keys", "Right", "/side", "Enter")
     wait(lambda s: "stream_SIDE" in s and "Esc hide" in s)
     tm("send-keys", "FOLLOW_SIDE", "Enter")
     wait(lambda s: "stream_SIDE_SECOND" in s and "Esc hide" in s)
     assert "stream_SIDE" in str(requests[-1]["messages"])
     tm("send-keys", "right-draft")
     wait(lambda s: "right-draft" in s)
-    tm("send-keys", "-H", "1b", "02")
-    wait(lambda s: "→ side" in s)
-    tm("send-keys", "main-draft")
+    click(72, 10)
+    wait(lambda s: "/side" in s)
+    tm("send-keys", "Right", "main-draft")
     s = wait(lambda s: "main-draft" in s and "right-draft" in s)
     assert tm("list-panes", "-a", "-F", "#{pane_id}").count("%") == 1
     print(s[:900])
@@ -237,7 +242,7 @@ try:
     wait(lambda s: "Sessions" not in s and "main-draft" in s and "right-draft" not in s)
     tm("resize-window", "-x", "160", "-y", "32")
     wait(lambda s: "main-draft" in s and "right-draft" in s)
-    tm("send-keys", "-H", "1b", "02")
+    click(135, 10)
     time.sleep(0.12)
     tm("send-keys", "Z")
     wait(lambda s: "right-draftZ" in s)
@@ -247,20 +252,20 @@ try:
     wait(lambda s: "tab filter" in s)
     tm("send-keys", "Escape")
     wait(lambda s: "Sessions" not in s and "Side chat" not in s)
-    tm("send-keys", "Right")
+    tm("send-keys", "/side", "Enter")
     wait(lambda s: "right-draftZ" in s)
     tm("send-keys", "C-u", "C-d")
     wait(lambda s: "Discard?" in s)
     tm("send-keys", "C-d")
     wait(lambda s: "Side chat" not in s)
-    tm("send-keys", "Right")
+    tm("send-keys", "/side", "Enter")
     wait(lambda s: "Ask about" in s and "SIDE_SECOND" not in s)
     wait(lambda s: "MAIN_DONE" in s)
     gates["SIDE"].clear()
     tm("send-keys", "SIDE_BLOCK", "Enter")
     wait(lambda s: "stream_" in s and "Ctrl+C stop" in s and "Side chat" in s)
     tm("send-keys", "Left")
-    wait(lambda s: "→ side" in s)
+    wait(lambda s: "/side" in s)
     tm("send-keys", "Left")
     wait(lambda s: "Working  1" in s and "● Side" in s)
     tm("send-keys", "x")

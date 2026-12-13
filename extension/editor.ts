@@ -1,10 +1,10 @@
-/** Empty-input sidebar gestures; all other editor behavior passes through. */
+/** Empty-input Sessions shortcut; all other editor behavior passes through. */
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, isKeyRepeat, matchesKey } from "@earendil-works/pi-tui";
 
 export interface GestureHandlers {
   /** Called when the gesture fires. */
-  onGesture: (editor: CustomEditor, edge: "left" | "right") => void;
+  onGesture: (editor: CustomEditor) => void;
   /** True while something else owns the screen; the gesture is suppressed. */
   isBlocked?: () => boolean;
   panelFocused?: () => boolean;
@@ -31,12 +31,10 @@ export function createGestureEditor(handlers: GestureHandlers) {
       const paste = this.pasting || data.includes("\x1b[200~");
       this.pasting = paste && !data.includes("\x1b[201~");
       if (!paste && !isKeyRelease(data) && !isKeyRepeat(data) && this.focused && !handlers.isBlocked?.()
-        && this.getText() === "" && !this.isShowingAutocomplete()) {
-        const edge = matchesKey(data, "left") ? "left" : matchesKey(data, "right") ? "right" : undefined;
-        if (edge && this.gestureBindings.matches(data, edge === "left" ? "tui.editor.cursorLeft" : "tui.editor.cursorRight")) {
-          handlers.onGesture(this, edge);
-          return;
-        }
+        && this.getText() === "" && !this.isShowingAutocomplete()
+        && matchesKey(data, "left") && this.gestureBindings.matches(data, "tui.editor.cursorLeft")) {
+        handlers.onGesture(this);
+        return;
       }
       super.handleInput(data);
     }

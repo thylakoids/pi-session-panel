@@ -4,9 +4,9 @@ import { matchesKey } from "@earendil-works/pi-tui";
 import { createGestureEditor } from "../extension/editor.ts";
 
 function editor() {
-  const state = { opened: 0, last: "", blocked: false, leftMovesCaret: true };
+  const state = { opened: 0, blocked: false, leftMovesCaret: true };
   const GestureEditor = createGestureEditor({
-    onGesture: (_, edge) => { state.opened++; state.last = edge; },
+    onGesture: () => { state.opened++; },
     isBlocked: () => state.blocked,
   });
   const instance = new GestureEditor(
@@ -59,10 +59,10 @@ test("a left key inside a pending paste does not open the panel", () => {
 });
 
 
-test("empty right opens Side; draft, paste, and held keys keep editor ownership", () => {
+test("right always stays with Main, including empty input, repeat and paste", () => {
   const { instance, state } = editor();
   instance.handleInput("\x1b[C");
-  assert.equal(state.last, "right");
+  assert.equal(state.opened, 0);
   instance.handleInput("\x1b[1;1:2C");
   instance.setText("draft");
   instance.handleInput("\x1b[C");
@@ -70,5 +70,5 @@ test("empty right opens Side; draft, paste, and held keys keep editor ownership"
   instance.handleInput("\x1b[200~");
   instance.handleInput("\x1b[C");
   instance.handleInput("\x1b[201~");
-  assert.equal(state.opened, 1);
+  assert.equal(state.opened, 0);
 });

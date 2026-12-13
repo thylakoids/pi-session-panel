@@ -201,7 +201,7 @@ export default function (pi: ExtensionAPI) {
     const next = right?.visible && right.tab === "agents" ? "" : summary(agents.rows, agents.pending);
     if (next !== status) {
       status = next;
-      ctx?.ui.setStatus?.("workspace-agents", next ? "Agents · " + next + "  →" : undefined);
+      ctx?.ui.setStatus?.("workspace-agents", next ? "Agents · " + next + "  /subagent" : undefined);
     }
     dock.redraw();
   };
@@ -447,10 +447,6 @@ export default function (pi: ExtensionAPI) {
     description: "Ask a separate follow-up in the right sidebar without interrupting Main",
     handler: async (args, context) => showSide(context, args),
   });
-  pi.registerShortcut?.("ctrl+alt+b", {
-    description: "Focus Side or return to Main",
-    handler: context => dock.focusedEdge === "right" ? dock.chat() : showSide(context),
-  });
   pi.registerCommand("sessions", {
     description: "Manage every running and closed pi session",
     handler: async (_args, commandContext) => showPanel(commandContext, !incoming),
@@ -477,9 +473,8 @@ export default function (pi: ExtensionAPI) {
     process.on("pi-session-panel:resume", resumePanel);
     const GestureEditor = createGestureEditor({
       // Only command handlers receive switchSession. Use the same route as /sessions.
-      onGesture: (editor, edge) => {
-        if (dock.has(edge)) dock.focus(edge);
-        else if (edge === "right") showRight(context, right?.tab ?? (agents.busy ? "agents" : "side"));
+      onGesture: editor => {
+        if (dock.has("left")) dock.focus("left");
         else editor.onSubmit?.("/sessions");
       },
       panelFocused: () => Boolean(dock.focusedEdge),

@@ -250,7 +250,6 @@ export class RightPanel {
     }
     const row = this.row;
     if (isKeyRepeat(data) && (matchesKey(data, "tab") || matchesKey(data, "return"))) return;
-    if (matchesKey(data, "ctrl+alt+b")) { this.main(); return; }
     if (matchesKey(data, "escape")) {
       if (isKeyRepeat(data)) return;
       if (this.confirm) this.confirm = undefined;
@@ -370,8 +369,8 @@ export class RightPanel {
         : active(row) ? "Enter steer · Ctrl+C stop · Esc list" : "Enter resume · Esc list";
     } else {
       hint = this.confirm === "side" ? "Discard? Ctrl+D / × · Esc cancel"
-        : this.side.busy ? (this.focused ? "Working…  Ctrl+C stop" : "Working…  → side")
-        : this.focused ? "← main  Esc hide  Ctrl+D clear" : "→ side";
+        : this.side.busy ? (this.focused ? "Working…  Ctrl+C stop" : "Working…  /side")
+        : this.focused ? "← main  Esc hide  Ctrl+D clear" : "/side";
       info = [this.side.model ?? this.ctx.model?.id, this.side.thinking ?? this.ctx.thinkingLevel].filter(Boolean).join(" · ");
     }
     const room = height - lines.length - 2;
