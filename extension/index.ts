@@ -197,18 +197,25 @@ export default function (pi: ExtensionAPI) {
   const keepWorkspace = () => Boolean(agents.busy || side?.busy || side?.hasContext || right?.hasDraft);
   const canReplace = (context: ExtensionContext) => !mainBusy && !keepWorkspace() && context.isIdle()
     && !context.hasPendingMessages?.() && !context.ui.getEditorText?.();
-  const refreshRight = () => {
-    const next = right?.visible && right.tab === "agents" ? "" : summary(agents.rows, agents.pending);
+  const updateStatus = () => {
+    const shown = right?.visible ? right.tab : undefined;
+    const tasks = shown === "agents" ? "" : summary(agents.rows, agents.pending);
+    const next = [side?.busy && shown !== "side" && "Side working · /side",
+      tasks && "Agents · " + tasks + "  /subagent"].filter(Boolean).join("  ");
     if (next !== status) {
       status = next;
-      ctx?.ui.setStatus?.("workspace-agents", next ? "Agents · " + next + "  /subagent" : undefined);
+      ctx?.ui.setStatus?.("workspace-agents", next || undefined);
     }
+  };
+  const refreshRight = () => {
+    updateStatus();
     dock.redraw();
   };
   function newSide(snapshot?: ReturnType<typeof sideHistory>) {
     return new SideThread(() => pi.getActiveTools(), () => {
       syncActivity();
       if (right?.visible && right.tab === "side") dock.redraw();
+      else updateStatus();
     }, snapshot);
   }
   function replaceSide(snapshot?: ReturnType<typeof sideHistory>) {
@@ -216,13 +223,14 @@ export default function (pi: ExtensionAPI) {
     side = newSide(snapshot);
     right?.resetSide(side);
     syncActivity();
+    refreshRight();
   }
   function showRight(context: ExtensionContext, tab: Tab, name?: string) {
     if (context.mode !== "tui") return;
     const thread = side ??= newSide();
     if (dock.has("right")) right?.show(tab, name);
     void dock.open(context, "right", true, (tui, theme, close) => {
-      right ??= new RightPanel(tui, theme, context, thread, agents, dock.chat, refreshRight, replaceSide);
+      right ??= new RightPanel(tui, theme, context, thread, agents, dock.chat, refreshRight);
       right.mount(close);
       right.show(tab, name);
       return right;
@@ -232,13 +240,18 @@ export default function (pi: ExtensionAPI) {
   async function showSide(context: ExtensionContext, text = "") {
     if (context.mode !== "tui") return;
     text = text.trim();
-    if (/^new(?:\s|$)/.test(text)) {
-      if ((side?.lines.length || right?.hasSideDraft || side?.busy) &&
-          !await context.ui.confirm("Start a new Side?", "Discard the current Side chat and draft, and stop any Side generation?")) return;
-      // Capture the exact fork point even if the first question comes much later.
-      // Validate before releasing the old conversation.
-      const snapshot = sideHistory(context.sessionManager.getBranch());
-      replaceSide(snapshot);
+    const clear = text === "clear";
+    if (clear || /^new(?:\s|$)/.test(text)) {
+      const hasContent = side?.hasContext || right?.hasSideDraft || side?.busy;
+      if (hasContent && !await context.ui.confirm(clear ? "Clear Side chat?" : "Start a new Side?",
+        side?.busy ? "Stop Side and discard its conversation and draft?" : "Discard this Side conversation and draft?")) return;
+      if (clear) {
+        if (side) replaceSide();
+        if (right?.tab === "side") right.hide();
+        return;
+      }
+      // Pin the branch before releasing the old conversation, even for a deferred question.
+      replaceSide(sideHistory(context.sessionManager.getBranch()));
       text = text.slice(3).trim();
     }
     const thread = showRight(context, "side");
@@ -456,7 +469,7 @@ export default function (pi: ExtensionAPI) {
 
   // ── wiring ──────────────────────────────────────────────────────────────────
   pi.registerCommand("side", {
-    description: "Open Side or ask a question. /side new [question] branches from the latest Main.",
+    description: "Open Side or ask a question. Use /side new [question] to branch or /side clear to discard.",
     handler: async (args, context) => showSide(context, args),
   });
   pi.registerCommand("sessions", {
@@ -479,7 +492,7 @@ export default function (pi: ExtensionAPI) {
     agents.connect(pi, () => {
       syncActivity();
       right?.update();
-      if (!right?.visible) refreshRight();
+      if (!right?.visible) updateStatus();
     }, name => showRight(context, "agents", name));
     process.off("pi-session-panel:resume", resumePanel);
     process.on("pi-session-panel:resume", resumePanel);
@@ -489,6 +502,7 @@ export default function (pi: ExtensionAPI) {
         if (dock.has("left")) dock.focus("left");
         else editor.onSubmit?.("/sessions");
       },
+      consumeHideRepeat: data => right?.consumeHideRepeat(data) ?? false,
       focusRight: () => {
         if (!dock.has("right")) return false;
         dock.focus("right");

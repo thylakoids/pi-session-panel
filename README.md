@@ -16,32 +16,39 @@ pi install git:github.com/thylakoids/pi-session-panel
 pi install ~/Agent/pi-session-panel
 ```
 
-## 跑起来
+## 工作空间
 
-- `/sessions` 打开左侧栏，右侧对话按剩余宽度排版，关闭后恢复全宽
-- 输入框完全为空时按 **左方向键** 打开面板；有草稿、补全或粘贴时保留编辑行为
-- `→` 只将焦点交还对话，`Enter` 打开选中会话；列表中按 `q` 收起左栏并返回 Main。`Esc` 不收起侧栏。
-- 单击标题或目录直接打开会话，单击顶部标签筛选。点击左栏空白或右侧对话切换焦点，拖动中间竖线调整宽度。左栏聚焦时标题和分隔线亮起、选中行反色；右侧聚焦时左栏减淡，输入框恢复正常亮度。
+| 操作 | 键位或命令 |
+|---|---|
+| 打开 Sessions | 空 Main 按 **←** 或 `/sessions` |
+| 从 Sessions 回 Main | **→** 保留左栏，`q` 收起左栏 |
+| 打开 Side | `/side` 继续原对话，`/side 问题` 直接追问 |
+| 从当前 Main 重新分支 | `/side new [问题]` |
+| 丢弃 Side | `/side clear`，有内容时先确认 |
+| 打开 Agents | `/subagent` 看任务，`/subagent worker 任务` 启动并查看 |
+| 在 Main 和已展开的右栏间切焦点 | `Ctrl+/` 或点击对话，两边草稿保留 |
+| 隐藏右栏 | 点击右上角 ›，或在空编辑框按 `Ctrl+D`。Agents 列表也能按 `q` |
 
-## Side：在右栏追问
+隐藏不打断任务。右栏隐藏时，底部显示 Side 和 Agents 的活动摘要。Main 的 **→** 保留原生编辑行为。部分终端将 `Ctrl+/` 和撤销键编码为相同字节，右栏展开时优先切焦点。
 
-输入 `/side 问题` 立即提问，或用 `/side` 聚焦。Main 的 **→** 保留原生编辑行为。第一次提问时从 Main 当前分支取一次快照，不带未完成的工具批次。之后在右栏独立追问，不会追加到 Main，也不会自动把答案发回 Main。发送到同一模型仍产生独立请求和用量，不保证共享提示缓存。
+- 右栏编辑时，`Ctrl+C` 优先清草稿，`Ctrl+D` 删除光标处的字符。空编辑框按 `Ctrl+D` 收起后会短暂拦截连按，避免意外退出 Main。
+- `Esc` 不隐藏侧栏。它取消当前编辑或确认，在 Main 和 Side 生成时只打断聚焦的对话。Side 空编辑框也可按 `Ctrl+C` 停止生成。
+- 鼠标滚轮或 PageUp/PageDown 浏览，拖动分隔线调宽。展开侧栏后，在 Main、Side 或 Agents 内拖选文字，松手复制。选区限当前可见区域，不跨栏拼接，无需改 tmux 鼠标设置。
+- 宽度不足时先折叠另一侧，再只显示聚焦区域。生成、待交付结果、Side 分支和草稿会阻止原地替换和从 Sessions 退出。仅后台任务在运行时，当前行 `x` 打开对应右栏。
 
-- `/side new [问题]` 从当前 Main 重新分支。确认后替换旧对话与草稿，停止旧 Side 的生成。不带问题也会立即固定分支位置，等到第一次提问才请求模型。普通 `/side` 始终复用当前 Side。
-- 右栏展开时，`Ctrl+/` 在 Main 和右栏间切换焦点并保留草稿。也可点击对话，或在右栏空输入框按 ← 返回 Main。点右上角 › 隐藏，后台继续生成。鼠标滚轮、PageUp/PageDown 浏览，拖动竖线调宽。某些终端将 `Ctrl+/` 和撤销键编码为同一字节，右栏展开时优先切焦点。
-- Side 聚焦时按 `Esc` 或 `Ctrl+C` 只停止 Side 的生成。空输入框连按两次 `Ctrl+D` 或两次点击 × 丢弃，下一次提问重新取快照。每个工作空间一个内存对话，退出或 `/reload` 后不保存。
-- 继承首次提问时的工作目录、模型和推理强度。只使用 Main 直接启用的 read、grep、find、ls，不启用 MCP、codemode 或子代理；没有交集时只问答。只支持能从 Pi 配置独立解析的模型，不自动更换 provider。
-- 右栏和 Sessions 共用布局。宽度不够时先折叠另一侧，再只显示聚焦区域。有 Side 对话或草稿时，从 Sessions 打开历史会话会保护当前工作空间，不原地覆盖。仅 Side 在运行时，Working 行标记 Side，当前行的 x 打开右栏而非打断 Main。
+### Side
 
-## Agents：在右栏查看和接管任务
+每个工作空间只有一个内存 Side。首次提问从 Main 当前分支取快照，略过未完成的工具批次。之后独立追问，不自动回传 Main。`/side new` 从确认时的 Main 重新分支，即使不带问题也立即固定分支位置，第一次提问才请求模型。替换或清空会停止旧 Side 的生成并丢弃旧草稿。退出或 `/reload` 后 Side 与草稿不保留。
 
-配合 [pi-interactive-subagents](https://github.com/thylakoids/pi-interactive-subagents) 的 RPC 版本使用。不装执行扩展时仍可使用 Sessions 和 Side。单个工作空间不需要 tmux。
+Side 继承首次提问时的工作目录、模型和推理强度。只使用 Main 直接启用的 read、grep、find、ls，不启用 MCP、codemode 或子代理。没有交集时只问答。只支持能从 Pi 配置独立解析的模型，不自动切换 provider。Side 会产生独立请求及用量，不保证共享提示缓存。
 
-- `/subagent` 打开任务列表；`/subagent worker 任务` 启动并查看任务。模型委派不抢焦点；右栏隐藏时底部显示活动摘要。点击标题或在列表、空编辑框按 Tab 切换 Side / Agents。
-- ↑↓ 选择，Enter 打开详情，再输入消息。运行中追加，结束后发送新消息恢复同一会话。每个任务独立保留草稿。`Shift+Tab` 返回列表，点 › 隐藏右栏。列表连按 x 或详情连按 Ctrl+C 只中断选中的任务。
-- 需要你回答时任务显示 ?。Enter 查看问题，↑↓ 切换选项，Enter 提交，Ctrl+D 拒绝，Esc 暂不处理。确认默认选择拒绝。旧原生 CLI 记录只读。
-- 展开侧栏后，在 Main、Side 或 Agents 内拖选文字，松手复制；选区限当前可见区域，不跨栏拼接。无需改 tmux 鼠标配置。
-- 正在运行的任务、待交付结果、Side 对话和未发草稿会阻止原地替换和从 Sessions 退出。只有后台任务在运行时，当前行 x 打开对应右栏。退出或 /reload 前请先完成任务并保存需要的内容，内存草稿不会持久化。
+### Agents
+
+配合 [pi-interactive-subagents](https://github.com/thylakoids/pi-interactive-subagents) 的 RPC 版本使用。未安装时仍可使用 Sessions 和 Side。单个工作空间不需要 tmux。
+
+- 在列表或空编辑框按 Tab 或点击标题切换 Side / Agents。↑↓ 选择任务，Enter 打开详情，Shift+Tab 返回列表。每个任务单独保留草稿，模型委派不抢焦点。
+- 运行中发消息可以追加指令，任务结束后发送新消息可恢复同一会话。旧原生 CLI 历史只读。列表连按 x 或详情空编辑框连按 Ctrl+C 中断选中任务，Esc 取消确认。
+- 任务显示 ? 时按 Enter 查看问题。↑↓ 选择，Enter 提交，确认默认选中拒绝。Esc 暂不处理，Ctrl+C 在无草稿时取消这次请求。Ctrl+D 隐藏时不会代答。
 
 ## 配置
 

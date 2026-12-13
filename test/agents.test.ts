@@ -46,10 +46,11 @@ function mount() {
   agents.rows = [row("alpha"), row("beta")];
   const calls: unknown[] = [];
   agents.feed = { history: async () => [], respond: async (...args: unknown[]) => { calls.push(args); },
-    send: async (...args: unknown[]) => { calls.push(args); } } as AgentFeed;
+    send: async (...args: unknown[]) => { calls.push(args); },
+    interrupt: async (id: string) => { calls.push(["stop", id]); } } as AgentFeed;
   const panel = new RightPanel({ terminal: { rows: 32, columns: 140 }, requestRender() {} } as any, theme, {} as any,
-    { lines: [] } as any, agents, () => {}, () => {}, () => assert.fail());
-  panel.mount(() => {}).show("agents");
+    { lines: [] } as any, agents, () => {}, () => {});
+  panel.mount(() => { calls.push("hide"); panel.dispose(); }).show("agents");
   panel.setFocused(true);
   const render = () => stripTerminalSequences(panel.render(theme, 46, 26).join("\n"));
   return { agents, calls, panel, render };
@@ -89,4 +90,65 @@ test("late history from a previously selected launch cannot replace current text
   await new Promise(resolve => setImmediate(resolve));
   assert.match(render(), /current-message/);
   assert.doesNotMatch(render(), /stale-message/);
+});
+
+test("only list q hides, drafts own Ctrl+D and Ctrl+C, and stopping names the selected launch", t => {
+  const { panel, calls, render } = mount();
+  t.after(() => panel.dispose());
+  const key = (k: string) => panel.handleInput(k);
+  key("\r"); key("q"); key("draft"); key("\x01"); key("\x04");
+  assert.match(render(), /draft/);
+  assert.deepEqual(calls, []);
+  key("\x03");
+  assert.doesNotMatch(render(), /draft|Stop agent/);
+  key("keep"); key("\x1b[Z"); key("x");
+  assert.match(render(), /Stop agent.*x again/);
+  key("\x1b"); key("q");
+  assert.deepEqual(calls, ["hide"]);
+  assert.ok(panel.hasDraft);
+  panel.mount(() => assert.fail()).show("agents");
+  panel.setFocused(true);
+  key("j"); key("x"); key("x");
+  assert.deepEqual(calls, ["hide", ["stop", "beta"]]);
+});
+
+test("hiding during a question never replies, and answer drafts survive a round trip", t => {
+  const { panel, agents, calls, render } = mount();
+  t.after(() => panel.dispose());
+  const key = (k: string) => panel.handleInput(k);
+  const alpha = agents.rows[0]!;
+  alpha.question = { id: "choice", method: "select", title: "Pick one", options: ["red", "blue"] };
+  panel.update(); key("\r");
+  assert.match(render(), /❯ red[\s\S]*blue/);
+  key("\x04");
+  assert.deepEqual(calls, ["hide"]);
+  panel.mount(() => assert.fail()).show("agents");
+  panel.setFocused(true);
+  alpha.question = { id: "input", method: "input", title: "Which one?" };
+  panel.update(); key("\r"); key("draft"); key("\x1b"); key("\r");
+  assert.match(render(), /draft/);
+  key("\x03"); assert.deepEqual(calls, ["hide"]);
+  key("\x03"); assert.deepEqual(calls, ["hide", ["alpha", "input", null]]);
+});
+
+test("Ctrl+D used to hide cannot immediately quit Main, later input stays native", t => {
+  const { panel } = mount();
+  t.after(() => panel.dispose());
+  let now = 10;
+  t.mock.method(performance, "now", () => now);
+  panel.handleInput("\x04");
+  assert.ok(panel.consumeHideRepeat("\x04"));
+  now += 600;
+  assert.equal(panel.consumeHideRepeat("\x04"), false);
+  panel.mount(() => panel.dispose());
+  panel.handleInput("\x04");
+  assert.equal(panel.consumeHideRepeat("a"), false);
+  assert.equal(panel.consumeHideRepeat("\x04"), false);
+});
+
+test("a split paste in the task list cannot activate shortcuts", t => {
+  const { panel, calls } = mount();
+  t.after(() => panel.dispose());
+  for (const data of ["\x1b[200~", "x", "x", "q", "\x1b[201~"]) panel.handleInput(data);
+  assert.deepEqual(calls, []);
 });

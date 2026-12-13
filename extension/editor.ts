@@ -7,6 +7,7 @@ export const isFocusToggle = (data: string) => data === "\x1f" || matchesKey(dat
 
 export interface GestureHandlers {
   focusRight?: () => boolean;
+  consumeHideRepeat?: (data: string) => boolean;
   /** Called when the gesture fires. */
   onGesture: (editor: CustomEditor) => void;
   /** True while something else owns the screen; the gesture is suppressed. */
@@ -32,6 +33,7 @@ export function createGestureEditor(handlers: GestureHandlers) {
     }
 
     handleInput(data: string): void {
+      if (handlers.consumeHideRepeat?.(data)) return;
       const paste = this.pasting || data.includes("\x1b[200~");
       this.pasting = paste && !data.includes("\x1b[201~");
       if (!paste && !isKeyRelease(data) && this.focused && !handlers.isBlocked?.() && !this.isShowingAutocomplete()) {
