@@ -529,7 +529,7 @@ export class SessionsPanel {
     this.revision++;
   }
 
-  async pointer(x: number, y: number, wheel = 0): Promise<void> {
+  async pointer(x: number, y: number, wheel = 0, focusOnly = false): Promise<void> {
     if (this.busy || this.disposed || this.rename || this.confirmation) return;
     if (wheel) {
       if (this.help) this.helpScroll = Math.max(0, this.helpScroll + wheel);
@@ -542,7 +542,7 @@ export class SessionsPanel {
       return;
     }
     if (this.help) return;
-    if (y === 1 && !this.searching) {
+    if (y === 1 && !this.searching && !focusOnly) {
       const tab = this.tabHits.find(hit => x >= hit.start && x < hit.end);
       if (tab) this.selectFilter(tab.filter);
       return;
@@ -554,7 +554,9 @@ export class SessionsPanel {
     if (!node?.row || node.row.sessionFile !== hit.sessionFile || node.row.sessionId !== hit.sessionId) return;
     this.scroll = "follow";
     this.select(node.index);
-    await this.handleInput("\r");
+    this.revision++;
+    // A current-row click should leave keyboard navigation in Sessions.
+    if (!focusOnly && !node.row.current) await this.handleInput("\r");
   }
 
   isEditingText(): boolean { return this.searching || this.rename !== null || this.help || this.confirmation !== null; }

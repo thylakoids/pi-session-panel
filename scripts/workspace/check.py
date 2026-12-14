@@ -213,8 +213,18 @@ try:
     assert {t["function"]["name"] for t in side["tools"]} == {"read", "ls"}
     assert all("MAIN_HELD" not in str(p["messages"]) for p in requests[1:3])
     wait(lambda s: "Side chat" in s and "Sessions" in s and "Esc stop" in s)
+    click(74, 10)
+    wait(lambda s: "Ctrl+/ side" in s and "← sessions" in s)
+    click(8, 5)
+    wait(lambda s: "tab filter" in s and "❯" in s.splitlines()[4])
+    click(8, 6)
+    time.sleep(0.12)
+    assert "tab filter" in screen(), "current-session click returned focus to Main"
+    click(153, 1)
+    wait(lambda s: "Side chat" in s and "Esc stop" in s and "← sessions" in s)
     click(153, 1)
     wait(lambda s: "Side chat" not in s and "Sessions" in s)
+    print("PASS cross-pane click only focuses, current session stays focused")
     wait(lambda s: "Side working" in s)
     gates["SIDE"].set()
     tm("send-keys", "Right", "/side", "Enter")

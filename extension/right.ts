@@ -232,7 +232,7 @@ export class RightPanel {
     this.choose(rows[Math.max(0, Math.min(rows.length - 1, i + delta))], false);
     this.update();
   }
-  pointer(x: number, y: number, wheel = 0) {
+  pointer(x: number, y: number, wheel = 0, focusOnly = false) {
     this.confirm = undefined;
     const hit = this.hits.get(y);
     if (wheel) {
@@ -244,6 +244,7 @@ export class RightPanel {
       return;
     }
     if (y === 0) {
+      if (focusOnly) return;
       if (x >= this.width - 3) { this.hide(); return; }
       if (this.tab !== "side" && x >= 2 && x <= 10) this.show("side");
       else if (this.tab !== "agents" && this.agents.feed && x >= 13 && x < 13 + ("Agents " + this.agents.rows.length).length) this.show("agents");
@@ -251,8 +252,8 @@ export class RightPanel {
     }
     if (hit) {
       const row = this.agents.rows.find(r => r.id === hit);
-      if (row) { this.choose(row, true); this.update(); }
-    } else if (this.tab === "agents" && this.row) this.detail = true;
+      if (row && (!focusOnly || row.id !== this.selected)) { this.choose(row, !focusOnly); this.update(); }
+    } else if (!focusOnly && this.tab === "agents" && this.row) this.detail = true;
   }
 
   handleInput(data: string) {

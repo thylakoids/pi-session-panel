@@ -364,7 +364,7 @@ export default function (pi: ExtensionAPI) {
         },
         render: (colors, width, height) => panel.render(colors, width, height),
         handleInput: data => panel.handleInput(data),
-        pointer: (x, y, wheel) => panel.pointer(x, y, wheel),
+        pointer: (x, y, wheel, focusOnly) => panel.pointer(x, y, wheel, focusOnly),
         invalidate: () => panel.invalidate(),
         dispose: () => { clearInterval(timer); panel.dispose(); mounted = undefined; },
       };

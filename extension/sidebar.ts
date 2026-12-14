@@ -8,7 +8,7 @@ type Mouse = Pick<TuiMouseEvent, "type" | "screenX" | "y" | "wheelDelta">;
 type Pane = {
   render(theme: Theme, width: number, height: number): string[];
   handleInput(data: string): void | Promise<void>;
-  pointer(x: number, y: number, wheel?: number): void | Promise<void>;
+  pointer(x: number, y: number, wheel?: number, focusOnly?: boolean): void | Promise<void>;
   setFocused(value: boolean): void;
   invalidate(): void;
   dispose(): void;
@@ -46,7 +46,7 @@ export class WorkspaceLayout {
   private recent: Edge = "left";
   private release?: () => void;
   private dragging?: Edge;
-  private selection?: { range: PaneSelection; right: boolean };
+  private selection?: { range: PaneSelection; right: boolean; focusOnly: boolean };
   private copyError = () => {};
   private holding = false;
   private snapshot?: OverlayHandle;
@@ -159,8 +159,8 @@ export class WorkspaceLayout {
 
   private fullscreenMouse = (event: TuiMouseEvent) => {
     if (event.type === "press" && event.button !== "left") return;
-    // Leave Main clicks (including links and editor positioning) to Pi. Take
-    // capture on the first drag, even if it has already crossed into an overlay.
+    // Pi handles clicks within an already focused Main. A cross-pane press
+    // only changes focus, and can still begin a drag in the destination.
     if (this.mouse(event)) return { handled: true, capture: Boolean(this.dragging || this.selection) };
   };
 
@@ -180,11 +180,10 @@ export class WorkspaceLayout {
       this.selection = undefined;
       if (!selection) return;
       const click = selection.range.release(event, this.copyError);
-      if (click && selection.right) {
-        this.focus("right");
-        this.pointer("right", click.screenX - (columns - right), click.y);
+      if (click && selection.right && this.active === "right") {
+        this.pointer("right", click.screenX - (columns - right), click.y, undefined, selection.focusOnly);
       }
-      return selection.right || !click;
+      return selection.right || selection.focusOnly || !click;
     }
     if (event.type === "drag" && this.dragging && columns >= MIN_SPLIT) {
       const edge = this.dragging;
@@ -204,8 +203,10 @@ export class WorkspaceLayout {
     const edge = x < left ? "left" : x >= columns - right ? "right" : undefined;
     if (!edge) {
       if (event.type === "press") {
+        const focusOnly = Boolean(this.active);
         this.chat();
-        this.selection = { range: new PaneSelection(this.screen!, left, columns - left - right, event), right: false };
+        this.selection = { range: new PaneSelection(this.screen!, left, columns - left - right, event), right: false, focusOnly };
+        return focusOnly;
       }
       return;
     }
@@ -215,18 +216,19 @@ export class WorkspaceLayout {
         this.dragging = edge;
         return true;
       }
+      const focusOnly = this.active !== edge;
+      if (focusOnly) this.focus(edge);
       if (edge === "right") {
-        this.selection = { range: new PaneSelection(this.screen!, columns - right + 2, right - 2, event), right: true };
-        return true;
-      }
-      this.focus(edge);
+        this.selection = { range: new PaneSelection(this.screen!, columns - right + 2, right - 2, event), right: true, focusOnly };
+      } else this.pointer(edge, local, event.y, undefined, focusOnly);
+      return true;
     }
     this.pointer(edge, local, event.y, event.wheelDelta);
     return true;
   }
 
-  private pointer(edge: Edge, local: number, y: number, wheel?: number) {
-    const pending = this.slots[edge]?.pane.pointer(local, y, wheel);
+  private pointer(edge: Edge, local: number, y: number, wheel?: number, focusOnly = false) {
+    const pending = this.slots[edge]?.pane.pointer(local, y, wheel, focusOnly);
     if (pending) void pending.finally(this.redraw);
     this.redraw();
   }

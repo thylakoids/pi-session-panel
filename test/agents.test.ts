@@ -152,3 +152,26 @@ test("a split paste in the task list cannot activate shortcuts", t => {
   for (const data of ["\x1b[200~", "x", "x", "q", "\x1b[201~"]) panel.handleInput(data);
   assert.deepEqual(calls, []);
 });
+
+test("focus clicks cannot hide the right pane, change tabs or open an agent editor", t => {
+  const { panel, render, calls } = mount();
+  t.after(() => panel.dispose());
+  const lines = render().split("\n");
+  const beta = lines.findIndex(line => line.includes("beta"));
+  panel.pointer(45, 0, 0, true);
+  panel.pointer(4, 0, 0, true);
+  assert.deepEqual(calls, []);
+  assert.equal(panel.tab, "agents");
+  panel.pointer(6, beta, 0, true);
+  assert.match(render(), /❯ .*beta/);
+  assert.match(render(), /Enter chat/);
+  panel.pointer(6, beta);
+  assert.match(render(), /Enter steer/);
+  panel.handleInput("draft");
+  panel.pointer(6, beta, 0, true);
+  assert.match(render(), /draft/);
+  panel.pointer(4, 0);
+  assert.equal(panel.tab, "side");
+  panel.pointer(45, 0);
+  assert.deepEqual(calls, ["hide"]);
+});
