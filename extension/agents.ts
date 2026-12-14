@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { spinnerGlyphAt } from "./panel.ts";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { cleanLabel, padEndVisible, spinnerGlyphAt } from "./format.ts";
 import type { ChatLine } from "./side.ts";
 
 /** The runtime owns launches. Names are for display; actions always carry the observed launch id. */
@@ -31,7 +31,19 @@ export function active(row: AgentRow) {
 }
 
 const waiting = (row: AgentRow) => row.state === "waiting" || Boolean(row.question);
-const label = (text: string) => stripTerminalSequences(text).replace(/\s+/g, " ").trim();
+const icons = { starting: "◌", waiting: "?", finishing: "…", done: "✓", failed: "!", interrupted: "■" };
+
+/** Main and Agents use the same clock, glyph and vocabulary for the same launch. */
+export function agentStatus(row: AgentRow, now: number) {
+  const seconds = Math.max(0, Math.floor((now - row.startedAt) / 1000));
+  const elapsed = String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
+  const state = waiting(row) ? "waiting" : row.state;
+  const glyph = state === "running" ? spinnerGlyphAt(now) : icons[state];
+  const color = state === "failed" ? "error" : state === "waiting" ? "warning" : active(row) ? "accent" : "muted";
+  const detail = row.question ? "Waiting for you" : (state === "running" || state === "waiting") && row.detail
+    ? cleanLabel(row.detail) : state;
+  return { glyph, color, elapsed, detail, state } as const;
+}
 
 /** Only active launches belong above Main. Keep user prompts and tool arguments in the detail view. */
 export function renderAgentStatus(theme: Theme, live: AgentRow[], width: number, height: number, now = Date.now()): string[] {
@@ -46,17 +58,12 @@ export function renderAgentStatus(theme: Theme, live: AgentRow[], width: number,
   const hint = width >= visibleWidth(title) + 16 ? " /subagent " : "";
   const lines = [border(truncateToWidth(title + " " + "─".repeat(Math.max(0, width - visibleWidth(title + hint) - 2)) + hint + "╮", width, "…"))];
   for (const row of shown) {
-    const seconds = Math.max(0, Math.floor((now - row.startedAt) / 1000));
-    const elapsed = String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
-    const glyph = waiting(row) ? theme.fg("warning", "?") : theme.fg("accent", spinnerGlyphAt(now));
-    const prefix = border("│ ") + glyph + " " + theme.fg("dim", elapsed) + "  ";
-    const detail = row.question ? "Waiting for you" : row.state === "running" || row.state === "waiting"
-      ? label(row.detail || row.state) : row.state;
+    const { glyph, color, elapsed, detail } = agentStatus(row, now);
+    const prefix = border("│ ") + theme.fg(color, glyph) + " " + theme.fg("dim", elapsed) + "  ";
     const room = Math.max(0, width - visibleWidth(prefix) - 2);
     const status = truncateToWidth(detail, Math.max(0, Math.min(room - 10, Math.floor(room / 2))), "…");
-    const name = truncateToWidth(label(row.name), Math.max(0, room - visibleWidth(status) - 1), "…");
-    const gap = " ".repeat(Math.max(0, room - visibleWidth(name + status)));
-    const line = prefix + name + gap + theme.fg(waiting(row) ? "warning" : "muted", status) + border(" │");
+    const name = truncateToWidth(cleanLabel(row.name), Math.max(0, room - visibleWidth(status) - 1), "…");
+    const line = prefix + padEndVisible(name, room - visibleWidth(status)) + theme.fg(waiting(row) ? color : "muted", status) + border(" │");
     lines.push(truncateToWidth(line, width, ""));
   }
   const extra = live.length > count ? "╰─ +" + (live.length - count) + " more " : "╰";
@@ -76,6 +83,7 @@ export class Agents {
   private refresh?: ReturnType<typeof setTimeout>;
   private changed = () => {};
   get busy() { return this.pending > 0 || this.rows.some(active); }
+  get pendingOnly() { return this.pending > 0 && !this.live.length; }
 
   updateWidget(ui: ExtensionContext["ui"]) {
     this.live = this.rows.filter(active);
@@ -104,7 +112,11 @@ export class Agents {
         // Busy transitions protect the workspace synchronously, even while the sidebar is hidden.
         const previous = this.busy;
         this.read();
-        if (previous !== this.busy) this.changed();
+        if (previous !== this.busy) {
+          clearTimeout(this.refresh);
+          this.refresh = undefined;
+          this.changed();
+        }
         else if (!this.refresh) this.refresh = setTimeout(() => { this.refresh = undefined; this.changed(); }, 60);
       });
       this.read();
@@ -124,13 +136,13 @@ export class Agents {
   }
   dispose() {
     this.removeWidget?.();
-    this.live = [];
     for (const off of this.offs.splice(0)) off();
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     if (this.refresh) clearTimeout(this.refresh);
     this.refresh = undefined;
     this.rows = [];
+    this.live = [];
     this.pending = 0;
     this.feed = undefined;
     this.changed = () => {};

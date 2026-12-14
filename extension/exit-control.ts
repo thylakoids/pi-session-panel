@@ -1,4 +1,4 @@
-/** Instance-authenticated, target-owned shutdown on macOS and Linux. */
+/** Instance-authenticated workspace controls on macOS and Linux. */
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
@@ -15,6 +15,7 @@ export interface ExitTarget {
   pid: number;
   sessionFile?: string;
   idle: boolean;
+  mainRun?: string;
 }
 export interface ExitController {
   registration: ExitControl;
@@ -27,6 +28,7 @@ const MAX_MESSAGE = 4096;
 export async function createExitControl(options: {
   target(): ExitTarget;
   shutdown(): void;
+  interrupt?(): void;
   present?(view: Presentation): void;
 }): Promise<ExitController> {
   const directory = mkdtempSync(join(tmpdir(), "pi-exit-"));
@@ -50,12 +52,20 @@ export async function createExitControl(options: {
       handled = true;
       try {
         const request = JSON.parse(text.slice(0, text.indexOf("\n")));
-        if (closed || stopping || (request?.action !== "exit" && request?.action !== "present") || request.token !== registration.token) {
+        if (closed || stopping || !["exit", "interrupt", "present"].includes(request?.action) || request.token !== registration.token) {
           throw new Error("This Pi instance changed or is unavailable. Reload the target and refresh the panel.");
         }
         const current = options.target();
         if (request.pid !== current.pid || request.sessionFile !== current.sessionFile) {
           throw new Error("The target session changed. Refresh the panel.");
+        }
+        if (request.action === "interrupt") {
+          if (!options.interrupt || !current.mainRun || current.mainRun !== request.mainRun || current.idle) {
+            throw new Error("Main is no longer running this turn. Refresh the panel.");
+          }
+          options.interrupt();
+          socket.end('{"ok":true}\n');
+          return;
         }
         if (request.action === "present") {
           const view = request.view;
@@ -103,14 +113,19 @@ export async function createExitControl(options: {
 
 /** A failed channel never falls back to sending a signal to its PID. */
 export function requestExit(control: ExitControl, target: Pick<ExitTarget, "pid" | "sessionFile">): Promise<void> {
-  return requestControl(control, target);
+  return requestControl(control, target, { action: "exit" });
 }
 
 export function requestPresent(control: ExitControl, target: Pick<ExitTarget, "pid" | "sessionFile">, view: Presentation) {
-  return requestControl(control, target, view);
+  return requestControl(control, target, { action: "present", view });
 }
 
-function requestControl(control: ExitControl, target: Pick<ExitTarget, "pid" | "sessionFile">, view?: Presentation): Promise<void> {
+export function requestInterrupt(control: ExitControl, target: Pick<ExitTarget, "pid" | "sessionFile">, mainRun: string) {
+  return requestControl(control, target, { action: "interrupt", mainRun });
+}
+
+function requestControl(control: ExitControl, target: Pick<ExitTarget, "pid" | "sessionFile">,
+  request: { action: "exit" } | { action: "present"; view: Presentation } | { action: "interrupt"; mainRun: string }): Promise<void> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(control.endpoint);
     socket.setEncoding("utf8");
@@ -125,7 +140,7 @@ function requestControl(control: ExitControl, target: Pick<ExitTarget, "pid" | "
     const timer = setTimeout(() => finish(new Error("The target Pi did not answer. Reload the target and refresh the panel.")), DEADLINE_MS);
     socket.on("error", () => finish(new Error("Cannot contact this Pi instance. Reload the target and refresh the panel.")));
     socket.on("end", () => { if (!finished) finish(new Error("The target Pi closed without confirming the request. Refresh the panel.")); });
-    socket.on("connect", () => socket.write(JSON.stringify({ action: view ? "present" : "exit", view, token: control.token, pid: target.pid, sessionFile: target.sessionFile }) + "\n"));
+    socket.on("connect", () => socket.write(JSON.stringify({ ...request, token: control.token, pid: target.pid, sessionFile: target.sessionFile }) + "\n"));
     socket.on("data", chunk => {
       text += chunk.toString("utf8");
       if (text.length > MAX_MESSAGE) { finish(new Error("Invalid response from the target Pi.")); return; }

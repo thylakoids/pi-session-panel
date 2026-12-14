@@ -32,8 +32,8 @@ export class PaneSelection {
     // Keep native double-click word selection, but don't let the next click
     // expand to a screen-wide line across both dividers.
     if (screen.hasActiveSelection?.()) screen.resetTextSelection?.();
-    const frame = screen.getScreenLines?.() ?? screen.captureRenderState?.().previousLines.slice(-this.rows) ?? [];
-    this.lines = frame.map(line => sliceByColumn(line, col, width, true));
+    // Snapshot immutable rows now. Most presses are clicks and need no slicing.
+    this.lines = screen.getScreenLines?.() ?? screen.captureRenderState?.().previousLines.slice(-this.rows) ?? [];
   }
 
   private selected() {
@@ -52,7 +52,10 @@ export class PaneSelection {
   }
 
   private move(point: Point) {
-    if (!this.overlay) this.screen.resetTextSelection?.();
+    if (!this.overlay) {
+      this.screen.resetTextSelection?.();
+      this.lines = this.lines.map(line => sliceByColumn(line, this.col, this.width, true));
+    }
     this.end = {
       screenX: Math.max(this.col, Math.min(this.col + this.width - 1, point.screenX)),
       y: Math.max(0, Math.min(this.rows - 1, point.y)),

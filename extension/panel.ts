@@ -1,6 +1,6 @@
 import { decodeKittyPrintable, Input, isKeyRepeat, matchesKey, truncateToWidth as truncateGraphemes, visibleWidth, wrapTextWithAnsi, type KeyId } from "@earendil-works/pi-tui";
 import { sameRows, type SessionRow, type SessionState } from "./types.ts";
-import { formatAge, formatElapsed, shortCwd } from "./format.ts";
+import { formatAge, formatElapsed, padEndVisible, shortCwd, spinnerGlyphAt } from "./format.ts";
 import { matchSearch, parseSearch } from "./search.ts";
 
 /** Avoid grapheme segmentation for text that already fits. */
@@ -14,7 +14,7 @@ export interface PanelActions {
   generateName?(row: SessionRow, signal: AbortSignal): Promise<string>;
   /** Jump to the tmux pane. Only meaningful for live rows that live in tmux. */
   focus(row: SessionRow): void | Promise<void>;
-  /** Interrupt the running turn: Escape in that session's input box. */
+  /** Interrupt the displayed Main turn or inspect background work. */
   interrupt(row: SessionRow): void | Promise<void>;
   /** Ask the session to exit cleanly. */
   exit(row: SessionRow): void | Promise<void>;
@@ -53,13 +53,6 @@ function titleColor(row: SessionRow): string {
   return TITLE_COLORS[(hash >>> 0) % TITLE_COLORS.length]!;
 }
 
-/** The working glyph, following Claude Code 2.1.304. */
-const SPINNER_FRAMES = ["·", "✢", "✳", "✶", "✻", "✽"] as const;
-export function spinnerGlyphAt(elapsed: number): string {
-  const eased = (1 - Math.cos(2 * Math.PI * elapsed / 2000)) / 2;
-  return SPINNER_FRAMES[Math.round(eased * (SPINNER_FRAMES.length - 1))]!;
-}
-
 /** Age shown on the right of a row. Working counts to the second, the rest coarsely. */
 function ageOf(row: SessionRow, at = Date.now()): string {
   return row.state === "working"
@@ -76,9 +69,10 @@ interface Node {
   index: number;
 }
 
-/** Pad to a column count, not a code-unit count. */
-function padEndVisible(text: string, width: number): string {
-  return text + " ".repeat(Math.max(0, width - visibleWidth(text)));
+type RowNode = Node & { row: SessionRow };
+
+function sameTarget(a: SessionRow, b: SessionRow): boolean {
+  return a.key === b.key && a.sessionId === b.sessionId && a.sessionFile === b.sessionFile && a.processIdentity === b.processIdentity;
 }
 
 function createInput(value = "", prompt = "❯ "): Input {
@@ -122,14 +116,15 @@ function bindingMatches(data: string, key: PanelKey): boolean {
 
 export class SessionsPanel {
   private readonly options: PanelOptions;
-  private selected: string | null = null;
+  private selected?: RowNode;
+  private focusVersion = 0;
   private query = "";
   private filter = 0;
   private focused = true;
   private hits = new Map<number, SessionRow>();
   private tabHits: { start: number; end: number; filter: number }[] = [];
   private scroll: "follow" | "wheel" | "reveal" = "follow";
-  private browse?: { selected: string | null; index: number; start: number; scroll: "wheel" | "follow" };
+  private browse?: { selected?: RowNode; start: number; scroll: "wheel" | "follow" };
   private searchInput = createInput();
   private searching = false;
   private confirmation: SessionRow | null = null;
@@ -143,8 +138,7 @@ export class SessionsPanel {
   private revision = 0;
   private windowStart = 0;
   private error: string | null = null;
-  private pendingG = false;
-  private gTimer: ReturnType<typeof setTimeout> | null = null;
+  private gDeadline = 0;
   private busy: string | null = null;
   private disposed = false;
   private pageSize = 10;
@@ -152,7 +146,7 @@ export class SessionsPanel {
   private sourceRows: SessionRow[] = [];
   private sourceVersion: number | undefined;
   private orderedRows: SessionRow[] = [];
-  private projection: { query: string; nodes: Node[]; rows: Node[]; byId: Map<string, Node>; groups: Map<Section, SessionRow[]> } | null = null;
+  private projection: { query: string; nodes: Node[]; rows: RowNode[]; byId: Map<string, RowNode>; groups: Map<Section, SessionRow[]> } | null = null;
 
   constructor(options: PanelOptions) {
     this.options = options;
@@ -174,58 +168,57 @@ export class SessionsPanel {
     }
     if (scores.size) for (const group of groups.values()) group.sort((a, b) => scores.get(a)! - scores.get(b)!);
     const nodes: Node[] = [];
-    const rows: Node[] = [];
+    const rows: RowNode[] = [];
     for (const section of SECTIONS) {
       if ((this.filter === 1 && section === "closed") || (this.filter === 2 && section !== "closed")) continue;
       if (groups.get(section)!.length) nodes.push({ kind: "header", section, id: "header:" + section, position: nodes.length, index: -1 });
       for (const row of groups.get(section)!) {
-        const node: Node = { kind: "row", section, row, id: row.key, position: nodes.length, index: rows.length };
+        const node: RowNode = { kind: "row", section, row, id: row.key, position: nodes.length, index: rows.length };
         nodes.push(node);
         rows.push(node);
       }
     }
-    return this.projection = { query: this.query, nodes, rows, byId: new Map(nodes.map(n => [n.id, n])), groups };
+    return this.projection = { query: this.query, nodes, rows, byId: new Map(rows.map(n => [n.id, n])), groups };
   }
 
   nodes(): Node[] { return this.view().nodes; }
-  private selectable(): Node[] { return this.view().rows; }
-  private selectedRow(): SessionRow | null { return this.view().byId.get(this.selected ?? "")?.row ?? null; }
 
   /** Keep selection stable; a removed row yields to its nearest neighbour. */
   private clampSelection(): void {
     const { rows, byId } = this.view();
-    const node = byId.get(this.selected ?? "") ?? (this.selected === null && !this.query ? rows.find(n => n.row?.current) : undefined);
-    this.select(node?.index ?? this.selectedIndex);
+    const id = this.rename?.row.key ?? this.selected?.id;
+    const node = id !== undefined ? byId.get(id) : !this.query ? rows.find(n => n.row.current) : undefined;
+    this.select(node?.index ?? this.selected?.index ?? 0);
     if (!rows.length) this.windowStart = 0;
   }
 
-  private selectedIndex = 0;
+  private resetSelection(): void {
+    this.scroll = "follow";
+    this.selected = undefined;
+    this.windowStart = 0;
+    this.clampSelection();
+  }
 
   private select(index: number): void {
-    const rows = this.selectable();
-    this.selectedIndex = Math.max(0, Math.min(rows.length - 1, index));
-    this.selected = rows[this.selectedIndex]?.id ?? null;
+    const { rows } = this.view();
+    this.selected = rows[Math.max(0, Math.min(rows.length - 1, index))];
   }
 
   private selectFilter(filter: number): void {
     if (filter === this.filter) return;
     this.filter = filter;
     this.projection = null;
-    this.scroll = "follow";
-    this.selected = null;
-    this.selectedIndex = this.windowStart = 0;
-    this.clampSelection();
+    this.resetSelection();
     this.revision++;
   }
 
-  private move(delta: number): void { this.select(this.selectedIndex + delta); }
-  private jumpToEdge(edge: "first" | "last"): void { this.select(edge === "first" ? 0 : this.selectable().length - 1); }
+  private move(delta: number): void { this.select((this.selected?.index ?? 0) + delta); }
+  private jumpToEdge(edge: "first" | "last"): void { this.select(edge === "first" ? 0 : this.view().rows.length - 1); }
 
   private page(direction: -1 | 1): void {
-    const nodes = this.nodes();
-    const rows = this.selectable();
+    const { nodes, rows } = this.view();
     if (!rows.length) return;
-    const current = this.view().byId.get(this.selected ?? "")?.position ?? 0;
+    const current = this.selected?.position ?? 0;
     const target = current + direction * this.pageSize;
     const index = direction > 0 ? rows.findIndex(n => n.position >= target) : rows.findLastIndex(n => n.position <= target);
     this.select(index < 0 ? (direction > 0 ? rows.length - 1 : 0) : index);
@@ -233,17 +226,16 @@ export class SessionsPanel {
   }
 
   private async open(row: SessionRow): Promise<void> {
+    const focusVersion = this.focusVersion;
     if (await this.attempt(() => (row.state === "closed" ? this.options.actions.reopen(row) : this.options.actions.focus(row)))) {
       this.searching = false;
       if (!this.query) this.browse = undefined;
-      if (!this.disposed) this.options.focusChat?.();
+      if (!this.disposed && this.focused && this.focusVersion === focusVersion) this.options.focusChat?.();
     }
   }
 
   /** x means three different things. See docs/adr/0002. */
-  private async pressX(): Promise<void> {
-    const row = this.selectedRow();
-    if (!row) return;
+  private async pressX(row: SessionRow): Promise<void> {
     await this.attempt(async () => {
       if (row.state === "working") await this.options.actions.interrupt(row);
       else if (row.state === "idle") await this.options.actions.exit(row);
@@ -268,63 +260,52 @@ export class SessionsPanel {
       this.searching = false;
       if (this.browse) {
         this.selected = this.browse.selected;
-        this.selectedIndex = this.browse.index;
         this.windowStart = this.browse.start;
         this.scroll = this.browse.scroll;
         this.browse = undefined;
       }
       this.clampSelection();
     };
-    const open = async () => {
-      this.clampSelection();
-      const row = this.selectedRow();
-      if (row) await this.open(row);
-    };
+    const row = this.selected?.row;
+    const open = () => row && this.open(row);
+    const page = command(["pageUp", "pageDown"], "page", data => this.page(matchesKey(data, "pageUp") ? -1 : 1), false);
+    const edit = (data: string) => this.editInput(data);
+    const caret = command(["left", "right"], "caret", edit, !!this.rename);
+    const edges = command(["home", "end"], "first / last character", edit, false);
     if (this.rename) return [
       command(["return"], "save", () => this.saveRename()),
       ...(this.options.actions.generateName ? [command(["ctrl+g"], "generate", () => { void this.generateRename(); })] : []),
       command(["escape"], "cancel", () => { this.rename?.generation?.abort(); this.rename = null; this.error = null; }),
-      command(["left", "right"], "caret", (data) => this.editInput(data)),
-      command(["home", "end"], "first / last character", (data) => this.editInput(data), false),
+      caret, edges,
     ];
     if (this.searching) return [
       command(["up", "down"], "pick", (data) => this.move(matchesKey(data, "up") ? -1 : 1)),
-      command(["pageUp", "pageDown"], "page", (data) => this.page(matchesKey(data, "pageUp") ? -1 : 1), false),
+      page,
       command(["return"], "open", open),
       command(["escape"], "clear", clearSearch),
-      command(["left", "right"], "caret", (data) => this.editInput(data), false),
-      command(["home", "end"], "first / last character", (data) => this.editInput(data), false),
+      caret, edges,
     ];
-    const row = this.selectedRow();
     return [
       ...(row ? [
-        command(["up", "down", "j", "k"], "move", (data) => {
-          this.pendingG = false;
-          this.move(matchesKey(data, "k") || matchesKey(data, "up") ? -1 : 1);
-        }, 40, undefined, 2),
-        command(["pageUp", "pageDown"], "page", (data) => this.page(matchesKey(data, "pageUp") ? -1 : 1), false),
+        command(["up", "down", "j", "k"], "move", data => this.move(matchesKey(data, "k") || matchesKey(data, "up") ? -1 : 1), 40, undefined, 2),
+        page,
         command(["home", "end", "g", "G"], "first / last", (data) => {
           if (matchesKey(data, "home")) this.jumpToEdge("first");
           else if (matchesKey(data, "end") || bindingMatches(data, "G")) this.jumpToEdge("last");
-          else if (this.pendingG) {
-            this.pendingG = false;
-            if (this.gTimer) clearTimeout(this.gTimer);
+          else if (performance.now() < this.gDeadline) {
+            this.gDeadline = 0;
             this.jumpToEdge("first");
-          } else {
-            this.pendingG = true;
-            if (this.gTimer) clearTimeout(this.gTimer);
-            this.gTimer = setTimeout(() => (this.pendingG = false), 500);
-          }
+          } else this.gDeadline = performance.now() + 500;
         }, false, "home/end/gg/G"),
         command(["return"], "open", open, 5),
         command(["r"], "rename", () => { this.rename = { row, input: createInput(row.name, "") }; }, false),
-        command(["x"], row.background ? "inspect " + row.background : row.state === "working" ? "interrupt" : row.state === "idle" ? "exit" : "delete", () => this.pressX(), false),
+        command(["x"], row.background ? "inspect " + row.background : row.state === "working" ? "interrupt" : row.state === "idle" ? "exit" : "delete", () => this.pressX(row), false),
       ] : []),
       command(["tab", "shift+tab"], "filter", data => {
         this.selectFilter((this.filter + (matchesKey(data, "shift+tab") ? -1 : 1) + FILTERS.length) % FILTERS.length);
       }, false),
       command(["/"], "search", () => {
-        this.browse ??= { selected: this.selected, index: this.selectedIndex, start: this.windowStart, scroll: this.scroll === "wheel" ? "wheel" : "follow" };
+        this.browse ??= { selected: this.selected, start: this.windowStart, scroll: this.scroll === "wheel" ? "wheel" : "follow" };
         this.searching = true;
         this.searchInput = createInput(this.query);
       }, 6),
@@ -380,7 +361,7 @@ export class SessionsPanel {
       theme.fg("dim", padEndVisible(key, keyWidth)) + theme.fg("muted", action);
 
     // Separate columns by their widest cell plus a fixed gap.
-    const widest = Math.max(...keys.map(([k, a]) => keyWidth + visibleWidth(a))) + HELP_GAP;
+    const widest = Math.max(...keys.map(([, a]) => keyWidth + visibleWidth(a))) + HELP_GAP;
     const byWidth = Math.max(1, Math.floor(inner / widest));
     const byHeight = Math.ceil(keys.length / Math.max(1, rows));
     const columns = Math.max(1, Math.min(byHeight, byWidth));
@@ -440,31 +421,36 @@ export class SessionsPanel {
     if (input.getValue() === before) return;
     this.error = null;
     if (this.searching) {
-      this.scroll = "follow";
       this.query = input.getValue();
-      this.selected = null;
-      this.selectedIndex = 0;
-      this.windowStart = 0;
-      this.clampSelection();
+      this.resetSelection();
     }
   }
 
   async handleInput(data: string): Promise<void> {
-    if (this.busy || this.disposed) return;
+    if (this.disposed) return;
+    if (this.gDeadline && !bindingMatches(data, "g")) this.gDeadline = 0;
+    if (this.pasting || data.includes("\x1b[200~")) {
+      this.pasting = !data.includes("\x1b[201~");
+      if (!this.busy && !this.rename?.generation && (this.rename || this.searching)) this.editInput(data);
+      if (this.confirmation) { this.confirmation = null; this.revision++; }
+      return;
+    }
+    if (this.busy) return;
     if (!this.rename && !this.searching && bindingMatches(data, "x") && isKeyRepeat(data)) return;
     if (this.rename?.generation && !matchesKey(data, "escape")) return;
     const editing = this.rename;
+    const previous = this.selected?.row;
     this.refreshRows();
     if (editing && !this.rename) return;
+    this.clampSelection();
     if (this.confirmation) {
       if (isKeyRepeat(data)) return;
       const target = this.confirmation;
       this.confirmation = null;
       this.revision++;
       if (bindingMatches(data, "x")) {
-        const current = this.selectedRow();
-        if (current?.key !== target.key || current.state !== "closed" || current.sessionFile !== target.sessionFile ||
-            current.sessionId !== target.sessionId) return;
+        const current = this.selected?.row;
+        if (current?.state !== "closed" || !sameTarget(current, target)) return;
         this.busy = "delete";
         try { await this.attempt(() => this.options.actions.remove(current)); }
         finally { this.busy = null; this.refreshRows(); this.clampSelection(); this.revision++; }
@@ -472,36 +458,23 @@ export class SessionsPanel {
       }
       if (matchesKey(data, "escape")) return;
     }
-    if ((this.rename || this.searching) && (this.pasting || data.includes("\x1b[200~"))) {
-      this.pasting = !data.includes("\x1b[201~");
-      this.editInput(data);
-      return;
-    }
-    if (!matchesKey(data, "g")) {
-      this.pendingG = false;
-      if (this.gTimer) clearTimeout(this.gTimer);
-      this.gTimer = null;
-    }
-    if (!this.help && !this.rename && !this.searching) {
-      if (this.error) { this.error = null; this.revision++; }
-      this.clampSelection();
-    }
+    if (!this.help && !this.rename && !this.searching && this.error) { this.error = null; this.revision++; }
     const command = this.commands().find((command) => command.fallback || command.keys.some(key => bindingMatches(data, key)));
     if (command) {
       this.revision++;
-      const targetsList = !this.rename && !this.help && command.keys.some(key =>
-        ["return", "x", "r", "up", "down", "pageUp", "pageDown", "g"].includes(key));
-      if (targetsList && this.scroll === "reveal") return;
-      if (targetsList && this.scroll === "wheel") {
-        this.scroll = "follow";
-        // Never act on an off-screen selection. Reveal first, then require a fresh keypress.
-        const pos = this.view().byId.get(this.selected ?? "")?.position ?? -1;
-        if (pos >= 0 && (pos < this.windowStart || pos >= this.windowStart + this.pageSize)) {
-          this.scroll = "reveal";
-          return;
-        }
+      const key = command.keys[0];
+      const actsOnRow = !this.rename && (key === "return" || key === "r" || key === "x");
+      if (actsOnRow || (!this.help && !this.rename && (key === "up" || key === "pageUp" || key === "home"))) {
+        if (this.scroll === "reveal" || (actsOnRow && isKeyRepeat(data))) return;
+        const { row, position } = this.selected ?? {};
+        // Reveal a changed or off-screen target before accepting a fresh keypress.
+        const changed = actsOnRow && previous && row && (!sameTarget(previous, row) ||
+          (key === "x" && (previous.state !== row.state || previous.background !== row.background || previous.mainRun !== row.mainRun)));
+        const hidden = this.scroll === "wheel" && position !== undefined &&
+          (position < this.windowStart || position >= this.windowStart + this.pageSize);
+        this.scroll = changed || hidden ? "reveal" : "follow";
+        if (this.scroll === "reveal") return;
       }
-      if (targetsList && isKeyRepeat(data) && (command.keys.includes("return") || command.keys.includes("r"))) return;
       const pending = command.run(data);
       if (pending) {
         this.busy = command.action;
@@ -517,7 +490,7 @@ export class SessionsPanel {
     if (this.isEditingText() || this.query || this.busy) return;
     this.selectFilter(view.filter);
     this.windowStart = view.start;
-    this.selected = null;
+    this.selected = undefined;
     this.scroll = "follow";
     this.revision++;
   }
@@ -525,6 +498,8 @@ export class SessionsPanel {
   setFocused(value: boolean): void {
     if (value === this.focused) return;
     this.focused = value;
+    this.focusVersion++;
+    this.gDeadline = 0;
     this.confirmation = null;
     this.revision++;
   }
@@ -551,9 +526,9 @@ export class SessionsPanel {
     if (!hit) return;
     this.refreshRows();
     const node = this.view().byId.get(hit.key);
-    if (!node?.row || node.row.sessionFile !== hit.sessionFile || node.row.sessionId !== hit.sessionId) return;
+    if (!node || !sameTarget(node.row, hit)) return;
     this.scroll = "follow";
-    this.select(node.index);
+    this.selected = node;
     this.revision++;
     // A current-row click should leave keyboard navigation in Sessions.
     if (!focusOnly && !node.row.current) await this.handleInput("\r");
@@ -561,7 +536,7 @@ export class SessionsPanel {
 
   isEditingText(): boolean { return this.searching || this.rename !== null || this.help || this.confirmation !== null; }
 
-  selectedKey(): string | null { return this.selected; }
+  selectedKey(): string | null { return this.selected?.id ?? null; }
 
   errorText(): string | null { return this.error; }
 
@@ -591,7 +566,7 @@ export class SessionsPanel {
         if (editing.sessionId && row.sessionId && editing.sessionId !== row.sessionId) return false;
         return editing.sessionFile ? row.sessionFile === editing.sessionFile : row.key === editing.key;
       });
-      if (target) { this.rename.row = target; this.selected = target.key; }
+      if (target) this.rename.row = target;
       else { this.rename.generation?.abort(); this.rename = null; this.error = "This session is no longer in the list."; }
     }
     this.projection = null;
@@ -610,30 +585,26 @@ export class SessionsPanel {
   render(theme: any, width: number, height: number): string[] {
     const at = Date.now();
     this.refreshRows();
-    this.innerWidth = Math.max(1, width - 4);
-    this.pageSize = this.bodyBudget(height, this.innerWidth).budget;
+    const inner = Math.max(1, width - 4);
+    const bodyHeight = Math.max(1, height - 5);
+    const errorLines = this.error ? wrapTextWithAnsi(this.error, inner).slice(0, 2) : [];
+    const available = bodyHeight - errorLines.length - (this.searching ? 1 : 0);
+    this.pageSize = Math.max(1, inner >= WIDE_INNER ? available : Math.floor(available / 2));
     // Settle selection and scroll before caching the frame.
     this.clampSelection();
-    this.scrollIntoView(height);
+    this.scrollIntoView();
     if (this.scroll === "reveal") this.scroll = "follow";
     const key = this.frameKey(theme, width, height, at);
     if (this.frameCache?.key === key && this.frameCache.theme === theme) return this.frameCache.lines;
-    const lines = this.renderFrame(theme, width, height, at);
+    const lines = this.renderFrame(theme, width, height, at, { inner, bodyHeight, errorLines });
     this.frameCache = { key, theme, lines };
     return lines;
   }
 
-  /** How many body lines fit, and the wrapped error lines that eat into them. */
-  private bodyBudget(height: number, inner: number): { budget: number; errorLines: string[] } {
-    const errorLines = this.error ? wrapTextWithAnsi(this.error, inner).slice(0, 2) : [];
-    const available = height - 5 - errorLines.length - (this.searching ? 1 : 0);
-    return { budget: Math.max(1, inner >= WIDE_INNER ? available : Math.floor(available / 2)), errorLines };
-  }
-
-  private scrollIntoView(height: number): void {
+  private scrollIntoView(): void {
     const nodes = this.nodes();
-    const { budget } = this.bodyBudget(height, this.innerWidth);
-    const found = this.view().byId.get(this.selected ?? "")?.position ?? -1;
+    const budget = this.pageSize;
+    const found = this.selected?.position ?? -1;
     if (this.scroll !== "wheel" && found >= 0) {
       if (found <= this.windowStart) {
         const heading = budget > 1 && nodes[found - 1]?.kind === "header";
@@ -644,16 +615,14 @@ export class SessionsPanel {
     this.windowStart = Math.max(0, Math.min(this.windowStart, Math.max(0, nodes.length - budget)));
   }
 
-  private innerWidth = 76;
-
   private highlight(theme: any, line: string): string {
     if (!this.focused) return theme.bg("customMessageBg", theme.fg("muted", line));
     if (this.rename || !theme.inverse) return theme.bg("selectedBg", line);
     return theme.inverse(theme.fg("syntaxKeyword", theme.bold(line)));
   }
 
-  private renderFrame(theme: any, width: number, height: number, at: number): string[] {
-    const inner = Math.max(1, width - 4);
+  private renderFrame(theme: any, width: number, height: number, at: number,
+    { inner, bodyHeight, errorLines }: { inner: number; bodyHeight: number; errorLines: string[] }): string[] {
     const wide = inner >= WIDE_INNER;
     this.hits.clear();
     const border = (s: string) => theme.fg("borderMuted", s);
@@ -687,18 +656,20 @@ export class SessionsPanel {
             ? `Sessions — filter: ${this.query}`
             : "Sessions";
 
-    const { budget, errorLines } = this.bodyBudget(height, inner);
+    const budget = this.pageSize;
     const browsing = !this.help;
     const hasAbove = browsing && this.windowStart > 0;
     const hasBelow = browsing && this.windowStart + budget < total;
 
     let body: string[] = [];
     if (this.help) {
-      body = this.helpBody(theme, inner, Math.max(1, height - 5));
+      body = this.helpBody(theme, inner, bodyHeight);
     } else {
       if (this.searching) body.push(this.searchInput.render(inner)[0]!);
-      const nodes = this.nodes();
-      const rows = nodes.slice(this.windowStart, this.windowStart + budget);
+      const rows = this.nodes().slice(this.windowStart, this.windowStart + budget);
+      const metaWidth = wide ? Math.min(42, Math.floor(inner * 0.42)) : inner - 4;
+      const titleWidth = wide ? inner - metaWidth - 2 : inner;
+      const nameWidth = Math.max(1, titleWidth - 4);
       for (const node of rows) {
         if (node.kind === "header") {
           const title = node.section[0]!.toUpperCase() + node.section.slice(1);
@@ -707,17 +678,14 @@ export class SessionsPanel {
           continue;
         }
         const row = node.row!;
-        const isSelected = node.id === this.selected;
+        const isSelected = node === this.selected;
         const glyph = row.state === "working" ? spinnerGlyphAt(at) : row.current ? "●" : row.state === "idle" ? "○" : "·";
         const editing = this.rename?.row.key === row.key;
         const age = (row.background ? row.background + " " : "") + ageOf(row, at);
         const time = isSelected && this.busy === "open" ? "Opening…"
           : row.current && row.state === "working" ? "● " + age : age;
-        const metaWidth = wide ? Math.min(42, Math.floor(inner * 0.42)) : inner - 4;
         const room = Math.max(1, metaWidth - 1 - visibleWidth(time));
         const meta = padEndVisible(shortCwd(row.cwd, room), room) + " " + time;
-        const titleWidth = wide ? inner - metaWidth - 2 : inner;
-        const nameWidth = Math.max(1, titleWidth - 4);
         const name = editing ? this.rename!.input.render(nameWidth)[0]! : truncateToWidth(row.name, nameWidth, "…");
         this.hits.set(3 + body.length, row);
         if (isSelected) {
@@ -741,8 +709,8 @@ export class SessionsPanel {
     body.push(...errorLines.map((s) => theme.fg("error", s)));
 
     // Wrapped paths and errors must stay within the overlay height.
-    if (body.length > Math.max(1, height - 5)) body = body.slice(0, Math.max(1, height - 5));
-    while (body.length < Math.max(1, height - 5)) body.push("");
+    if (body.length > bodyHeight) body.length = bodyHeight;
+    while (body.length < bodyHeight) body.push("");
 
     const hintWidth = Math.max(0, inner - (hasBelow ? 2 : 0));
     const hint = padEndVisible(this.focused ? this.hint(theme, hintWidth) : theme.fg("dim", "← sessions"), hintWidth) + (hasBelow ? theme.fg("muted", " ↓") : "");
@@ -768,14 +736,11 @@ export class SessionsPanel {
 
   needsRedraw(theme: any, width: number, height: number): boolean {
     this.refreshRows();
-    this.clampSelection();
     return this.frameCache?.theme !== theme || this.frameKey(theme, width, height, Date.now()) !== this.frameCache?.key;
   }
 
   dispose(): void {
     this.rename?.generation?.abort();
     this.disposed = true;
-    if (this.gTimer) clearTimeout(this.gTimer);
-    this.gTimer = null;
   }
 }

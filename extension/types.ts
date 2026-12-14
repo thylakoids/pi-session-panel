@@ -12,6 +12,8 @@ export interface SessionRow {
   exitControl?: ExitControl;
   state: SessionState;
   background?: "Side" | "Agents";
+  /** Identity of the current Main turn, independent of background activity. */
+  mainRun?: string;
   /** The panel's host session, independent of the keyboard selection. */
   current?: boolean;
   /** Display name, already resolved the way `pi -r` resolves it. */
@@ -21,7 +23,7 @@ export interface SessionRow {
   updatedAt: number;
   /** When the current run started, epoch ms. Working rows only. */
   workingSince?: number;
-  /** tmux pane target, when the session runs inside tmux. Enables focus and Escape. */
+  /** tmux pane target, when the session runs inside tmux. Used for workspace switching. */
   pane?: string;
   /** Session JSONL path. Closed rows and live rows that know their file. */
   sessionFile?: string;
@@ -35,7 +37,7 @@ export interface SessionRow {
 export function sameRows(a: readonly SessionRow[], b: readonly SessionRow[]): boolean {
   return a.length === b.length && a.every((r, i) => {
     const p = b[i]!;
-    return r === p || (r.key === p.key && r.state === p.state && r.background === p.background && r.name === p.name && r.cwd === p.cwd &&
+    return r === p || (r.key === p.key && r.state === p.state && r.background === p.background && r.mainRun === p.mainRun && r.name === p.name && r.cwd === p.cwd &&
       r.updatedAt === p.updatedAt && r.workingSince === p.workingSince && r.current === p.current &&
       r.searchText === p.searchText && r.sessionId === p.sessionId && r.sessionFile === p.sessionFile &&
       r.pane === p.pane && r.processIdentity === p.processIdentity &&

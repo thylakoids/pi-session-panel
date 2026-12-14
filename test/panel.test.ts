@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { SessionsPanel } from "../extension/panel.ts";
+import type { SessionRow } from "../extension/types.ts";
 import { readRegistry, writeRecord, removeRecord } from "../extension/registry.ts";
 import { closedScanDir, insertClosed, isSubagentSession, scanClosed } from "../extension/closed.ts";
 import { parseSearch, matchSearch } from "../extension/search.ts";
@@ -23,7 +24,7 @@ const theme = {
   appearance: "dark",
 };
 
-function row(over: Record<string, unknown> = {}) {
+function row(over: Record<string, unknown> = {}): SessionRow {
   return {
     key: "live:1",
     state: "idle" as const,
@@ -135,6 +136,42 @@ test("focus clicks select without opening, and the current session stays in the 
   assert.equal(instance.position().filter, 0);
   await instance.pointer(6, other);
   assert.deepEqual(calls, ["focus", "chat"]);
+});
+
+test("a reused process key cannot inherit a click from the previous frame", async () => {
+  const target = row({ processIdentity: "first" });
+  const { instance, calls } = panel(() => [target]);
+  const y = instance.render(theme, 40, 12).findIndex(line => line.includes(target.name));
+  target.processIdentity = "replacement";
+  await instance.pointer(5, y);
+  assert.deepEqual(calls, []);
+});
+
+test("a refresh cannot redirect a row shortcut before the replacement is painted", async () => {
+  for (const key of ["x", "r", "\r"]) {
+    const rows = [row({ key: "old" }), row({ key: "other" })];
+    const { instance, calls } = panel(() => rows);
+    instance.render(theme, 40, 12);
+    rows.shift();
+    assert.ok(instance.needsRedraw(theme, 40, 12));
+    await instance.handleInput(key);
+    await instance.handleInput(key);
+    assert.deepEqual(calls, []);
+    assert.equal(instance.isEditingText(), false);
+    instance.render(theme, 40, 12);
+    assert.equal(instance.selectedKey(), "other");
+    await instance.handleInput("x");
+    assert.deepEqual(calls, ["exit"]);
+  }
+});
+
+test("x cannot turn an intended interrupt into exit on a newly idle session", async () => {
+  const rows = [row({ state: "working" })];
+  const { instance, calls } = panel(() => rows);
+  instance.render(theme, 40, 12);
+  rows[0] = row({ state: "idle" });
+  await instance.handleInput("x");
+  assert.deepEqual(calls, []);
 });
 
 test("narrow lists show directory and age below the title", () => {
@@ -561,6 +598,23 @@ test("changing search starts at the first result and clearing restores the origi
   assert.equal(instance.selectedKey(), "live:11", "clearing search restores the previous selection");
 });
 
+test("gg needs consecutive keys within 500 ms in the same focus", async t => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const { instance } = panel(() => [row({ key: "first" }), row({ key: "last" })]);
+  await instance.handleInput("G");
+  await instance.handleInput("g");
+  now += 501;
+  await instance.handleInput("g");
+  assert.equal(instance.selectedKey(), "last");
+  instance.setFocused(false);
+  instance.setFocused(true);
+  await instance.handleInput("g");
+  assert.equal(instance.selectedKey(), "last");
+  await instance.handleInput("g");
+  assert.equal(instance.selectedKey(), "first");
+});
+
 test("page keys navigate a screen at a time and Home/End reach the edges", async () => {
   const rows = Array.from({ length: 30 }, (_, index) => row({ key: `live:${index}`, name: `session ${index}` }));
   const { instance } = panel(() => rows);
@@ -592,6 +646,21 @@ test("opening a search result cannot be submitted twice while pending", async ()
   finish();
   await pending;
   assert.deepEqual(calls, ["chat"]);
+});
+
+test("a late open cannot take focus after leaving Sessions, even after returning", async () => {
+  for (const state of ["idle", "closed"]) for (const back of [false, true]) {
+    const pending = Promise.withResolvers<void>();
+    const { instance, calls } = panel(() => [row({ state })], {
+      focus: () => pending.promise, reopen: () => pending.promise,
+    });
+    const opening = instance.handleInput("\r");
+    instance.setFocused(false);
+    if (back) instance.setFocused(true);
+    pending.resolve();
+    await opening;
+    assert.deepEqual(calls, []);
+  }
 });
 
 test("a failed search action leaves the query editable", async () => {
@@ -700,7 +769,7 @@ test("an empty rename is refused instead of silently doing nothing", () => {
   for (let i = 0; i < 3; i++) instance.handleInput("\x7f");
   return instance.handleInput("\r").then(() => {
     assert.deepEqual(renamed, [], "nothing is written");
-    assert.match(instance.errorText(), /needs a name/, "and the user is told why");
+    assert.match(instance.errorText() ?? "", /needs a name/, "and the user is told why");
   });
 });
 
@@ -719,6 +788,17 @@ test("help groups movement aliases and reflects the selected action", async () =
   assert.doesNotMatch(closed, /x\s+interrupt/);
 });
 
+
+test("split paste cannot trigger Sessions shortcuts or confirm a pending deletion", async () => {
+  for (const state of ["idle", "closed"]) {
+    const { instance, calls } = panel(() => [row({ state })]);
+    if (state === "closed") await instance.handleInput("x");
+    for (const chunk of ["\x1b[200~", "x", "x", "\r", "q", "\x1b[201~"]) await instance.handleInput(chunk);
+    assert.deepEqual(calls, []);
+    await instance.handleInput("q");
+    assert.deepEqual(calls, ["close"]);
+  }
+});
 
 test("pasted key names remain text in rename", async () => {
   const renamed: string[] = [];

@@ -14,6 +14,7 @@ export interface RegistryRecord {
   cwd: string;
   state: "working" | "idle";
   background?: "Side" | "Agents";
+  mainRun?: string;
   workingSince?: number;
   updatedAt: number;
   pane?: string;
@@ -33,7 +34,7 @@ export function readRecord(dir: string, pid: number): RegistryRecord | undefined
     const record = JSON.parse(readFileSync(recordPath(dir, pid), "utf8"));
     if (!record || record.pid !== pid || typeof record.cwd !== "string" ||
       !["working", "idle"].includes(record.state) || !Number.isFinite(record.updatedAt)) return undefined;
-    for (const key of ["name", "sessionFile", "pane", "processIdentity"]) {
+    for (const key of ["name", "sessionFile", "pane", "processIdentity", "mainRun"]) {
       if (record[key] !== undefined && typeof record[key] !== "string") return undefined;
     }
     if (record.background !== undefined && !["Side", "Agents"].includes(record.background)) return undefined;

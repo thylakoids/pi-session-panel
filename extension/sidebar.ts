@@ -3,8 +3,10 @@ import { Container, HStack, type Component, type OverlayHandle, type TUI, type T
 import { PaneSelection } from "./selection.ts";
 
 export const MIN_SPLIT = 86;
+const MAIN_MIN = 48;
+const MIN_WIDTH = { left: 24, right: 32 };
 type Edge = "left" | "right";
-type Mouse = Pick<TuiMouseEvent, "type" | "screenX" | "y" | "wheelDelta">;
+type Mouse = { button?: TuiMouseEvent["button"] } & Pick<TuiMouseEvent, "type" | "screenX" | "y" | "wheelDelta">;
 type Pane = {
   render(theme: Theme, width: number, height: number): string[];
   handleInput(data: string): void | Promise<void>;
@@ -14,22 +16,27 @@ type Pane = {
   dispose(): void;
 };
 type Slot = { pane: Pane; handle?: OverlayHandle; frame: string[] };
+type Gesture = { columns: number; rows: number } & (
+  | { kind: "resize"; edge: Edge; offset: number }
+  | { kind: "left"; x: number; y: number; focusOnly: boolean }
+  | { kind: "main" | "right"; range: PaneSelection; focusOnly: boolean }
+);
 // Fullscreen Pi exposes a layout root; regular Pi exposes its list of children.
 type Screen = TUI & { getFocusedComponent?(): Component | null; layoutRoot?: Component; setLayoutRoot?(root: Component): void };
 
 export function sidebarWidth(columns: number, preferred?: number): number {
   if (columns < MIN_SPLIT) return columns;
   const desired = preferred ?? Math.min(46, Math.max(32, Math.round(columns * 0.27)));
-  return Math.min(Math.max(24, desired), columns - 48);
+  return Math.min(Math.max(MIN_WIDTH.left, desired), columns - MAIN_MIN);
 }
 
 /** Never steal the last 48 columns from Main. Shrinking is temporary. */
 export function splitWidths(columns: number, left: number, right: number, active?: Edge) {
   if (columns < MIN_SPLIT) return { left: active === "left" ? columns : 0, right: active === "right" ? columns : 0 };
-  const space = columns - 48;
+  const space = columns - MAIN_MIN;
   if (left && right && left + right > space) {
-    if (space < 24 + 32) return active === "right" ? { left: 0, right } : { left, right: 0 };
-    left = Math.min(space - 32, Math.max(24, Math.round(space * left / (left + right))));
+    if (space < MIN_WIDTH.left + MIN_WIDTH.right) return active === "right" ? { left: 0, right } : { left, right: 0 };
+    left = Math.min(space - MIN_WIDTH.right, Math.max(MIN_WIDTH.left, Math.round(space * left / (left + right))));
     right = space - left;
   }
   return { left, right };
@@ -45,8 +52,7 @@ export class WorkspaceLayout {
   private active?: Edge;
   private recent: Edge = "left";
   private release?: () => void;
-  private dragging?: Edge;
-  private selection?: { range: PaneSelection; right: boolean; focusOnly: boolean };
+  private gesture?: Gesture;
   private copyError = () => {};
   private holding = false;
   private snapshot?: OverlayHandle;
@@ -58,7 +64,7 @@ export class WorkspaceLayout {
     if (columns < MIN_SPLIT) return splitWidths(columns, 0, 0, this.active);
     const left = this.slots.left || this.snapshot ? sidebarWidth(columns, this.leftWidth) : 0;
     const preferred = this.rightWidth ?? Math.round(columns * 0.35);
-    const right = this.slots.right ? Math.min(columns - 48, Math.max(32, preferred)) : 0;
+    const right = this.slots.right ? Math.min(columns - MAIN_MIN, Math.max(MIN_WIDTH.right, preferred)) : 0;
     return splitWidths(columns, left, right, this.active ?? this.recent);
   }
   width(edge: Edge) { return this.widths(this.screen?.terminal.columns ?? 100)[edge]; }
@@ -88,12 +94,11 @@ export class WorkspaceLayout {
     this.release = undefined;
     this.screen = undefined;
     this.main = undefined;
-    this.dragging = undefined;
   }
   private remove(edge: Edge) {
     const slot = this.slots[edge];
     if (!slot) return;
-    this.cancelSelection();
+    this.cancelGesture();
     const tui = this.screen!;
     if (edge === "left" && this.holding && this.width(edge) && slot.frame.length && tui.showOverlay) {
       const width = this.width(edge);
@@ -103,7 +108,6 @@ export class WorkspaceLayout {
     }
     delete this.slots[edge];
     if (this.active === edge) this.active = undefined;
-    if (this.dragging === edge) this.dragging = undefined;
     slot.pane.dispose();
     this.detachIfEmpty();
   }
@@ -126,6 +130,7 @@ export class WorkspaceLayout {
         return {
           get focused() { return focused; },
           set focused(value: boolean) {
+            if (focused !== value) dock.cancelGesture();
             focused = value;
             if (value) dock.active = dock.recent = edge;
             else if (dock.active === edge) dock.active = undefined;
@@ -134,11 +139,7 @@ export class WorkspaceLayout {
           invalidate: () => pane.invalidate(),
           render: (width: number) => slot!.frame = this.width(edge) ? pane.render(theme, width, this.height) : [],
           handleMouse: this.fullscreenMouse,
-          handleInput: (data: string) => {
-            const pending = pane.handleInput(data);
-            this.redraw();
-            if (pending) void pending.finally(this.redraw);
-          },
+          handleInput: (data: string) => this.afterInput(pane.handleInput(data)),
           dispose,
         };
       }, {
@@ -152,83 +153,93 @@ export class WorkspaceLayout {
     } finally { dispose(); }
   }
 
-  private cancelSelection() {
-    this.selection?.range.cancel();
-    this.selection = undefined;
+  private cancelGesture() {
+    if (this.gesture && "range" in this.gesture) this.gesture.range.cancel();
+    this.gesture = undefined;
   }
 
   private fullscreenMouse = (event: TuiMouseEvent) => {
-    if (event.type === "press" && event.button !== "left") return;
-    // Pi handles clicks within an already focused Main. A cross-pane press
-    // only changes focus, and can still begin a drag in the destination.
-    if (this.mouse(event)) return { handled: true, capture: Boolean(this.dragging || this.selection) };
+    // Already focused Main keeps Pi's native clicks and double-click selection.
+    if (this.mouse(event)) return { handled: true, capture: Boolean(this.gesture) };
   };
 
   private mouse(event: Mouse) {
-    const columns = this.screen!.terminal.columns;
+    if (!this.screen) return;
+    if (event.button === "middle" || event.button === "right") {
+      this.cancelGesture();
+      return;
+    }
+    const { columns, rows } = this.screen.terminal;
     const { left, right } = this.widths(columns);
-    const x = event.screenX;
-    if (event.type === "press" || event.type === "wheel") this.cancelSelection();
-    if (event.type === "press") this.dragging = undefined;
-    if (event.type === "drag" && this.selection) {
-      this.selection.range.drag(event);
-      return true;
-    }
-    if (event.type === "release") {
-      this.dragging = undefined;
-      const selection = this.selection;
-      this.selection = undefined;
-      if (!selection) return;
-      const click = selection.range.release(event, this.copyError);
-      if (click && selection.right && this.active === "right") {
-        this.pointer("right", click.screenX - (columns - right), click.y, undefined, selection.focusOnly);
-      }
-      return selection.right || selection.focusOnly || !click;
-    }
-    if (event.type === "drag" && this.dragging && columns >= MIN_SPLIT) {
-      const edge = this.dragging;
-      const both = left > 0 && right > 0;
-      const max = columns - 48 - (both ? (edge === "left" ? 32 : 24) : 0);
-      if (edge === "left") {
-        this.leftWidth = Math.min(max, Math.max(24, x + 1));
-        if (both && this.leftWidth + right > columns - 48) this.rightWidth = columns - 48 - this.leftWidth;
-      } else {
-        this.rightWidth = Math.min(max, Math.max(32, columns - x));
-        if (both && this.rightWidth + left > columns - 48) this.leftWidth = columns - 48 - this.rightWidth;
-      }
-      this.redraw();
-      return;
-    }
-    if (event.type !== "press" && event.type !== "wheel") return;
-    const edge = x < left ? "left" : x >= columns - right ? "right" : undefined;
-    if (!edge) {
-      if (event.type === "press") {
-        const focusOnly = Boolean(this.active);
-        this.chat();
-        this.selection = { range: new PaneSelection(this.screen!, left, columns - left - right, event), right: false, focusOnly };
-        return focusOnly;
-      }
-      return;
-    }
-    const local = edge === "left" ? x : x - (columns - right);
-    if (event.type === "press") {
-      if (columns >= MIN_SPLIT && (edge === "left" ? local >= left - 2 : local < 2)) {
-        this.dragging = edge;
+    const { type, screenX: x, y } = event;
+    const gesture = this.gesture;
+    if (type === "drag" || type === "release") {
+      if (!gesture) return;
+      if (columns !== gesture.columns || rows !== gesture.rows) {
+        this.cancelGesture();
         return true;
       }
-      const focusOnly = this.active !== edge;
-      if (focusOnly) this.focus(edge);
-      if (edge === "right") {
-        this.selection = { range: new PaneSelection(this.screen!, columns - right + 2, right - 2, event), right: true, focusOnly };
-      } else this.pointer(edge, local, event.y, undefined, focusOnly);
+      if (type === "release") this.gesture = undefined;
+      if (gesture.kind === "resize") {
+        const { edge, offset } = gesture;
+        const width = edge === "left" ? x + offset : columns - x + offset;
+        if (width !== (edge === "left" ? left : right)) this.resize(edge, width, columns, left, right);
+      } else if (gesture.kind === "left") {
+        // Sessions has no text selection. A drag must never open the row underneath.
+        this.gesture = undefined;
+        if (type === "release" && x === gesture.x && y === gesture.y) this.pointer("left", x, y, undefined, gesture.focusOnly);
+      } else if (type === "drag") gesture.range.drag(event);
+      else {
+        const click = gesture.range.release(event, this.copyError);
+        if (gesture.kind === "main") return gesture.focusOnly || !click;
+        if (click) this.pointer("right", x - (columns - right), y, undefined, gesture.focusOnly);
+      }
       return true;
     }
-    this.pointer(edge, local, event.y, event.wheelDelta);
-    return true;
+    if (type !== "press" && type !== "wheel") return;
+    this.cancelGesture();
+    if (x < 0 || x >= columns || y < 0 || y >= rows) return;
+    const edge = x < left ? "left" : x >= columns - right ? "right" : undefined;
+    const local = edge === "right" ? x - (columns - right) : x;
+    if (type === "wheel") {
+      if (!edge) return;
+      this.pointer(edge, local, y, event.wheelDelta);
+      return true;
+    }
+    if (edge && (edge === "left" ? local >= left - 2 : local < 2)) {
+      if (columns >= MIN_SPLIT) this.gesture = { kind: "resize", edge, columns, rows, offset: edge === "left" ? left - x : local };
+      return true;
+    }
+    const focusOnly = this.active !== edge;
+    if (focusOnly) {
+      if (edge) this.focus(edge);
+      else this.chat();
+    }
+    if (edge === "left") this.gesture = { kind: "left", x, y, columns, rows, focusOnly };
+    else {
+      const col = edge ? columns - right + 2 : left;
+      const width = edge ? right - 2 : columns - left - right;
+      this.gesture = { kind: edge ?? "main", columns, rows, focusOnly, range: new PaneSelection(this.screen, col, width, event) };
+    }
+    return Boolean(edge || focusOnly);
+  }
+
+  private resize(edge: Edge, width: number, columns: number, left: number, right: number) {
+    const space = columns - MAIN_MIN;
+    const other = edge === "left" ? "right" : "left";
+    const opposite = edge === "left" ? right : left;
+    const max = space - (opposite ? MIN_WIDTH[other] : 0);
+    const next = Math.min(max, Math.max(MIN_WIDTH[edge], width));
+    this[`${edge}Width`] = next;
+    if (next + opposite > space) this[`${other}Width`] = space - next;
+    this.redraw();
   }
 
   private pointer(edge: Edge, local: number, y: number, wheel?: number, focusOnly = false) {
-    const pending = this.slots[edge]?.pane.pointer(local, y, wheel, focusOnly);
+    this.afterInput(this.slots[edge]?.pane.pointer(local, y, wheel, focusOnly));
+  }
+
+  private afterInput(pending: void | Promise<void>) {
     if (pending) void pending.finally(this.redraw);
     this.redraw();
   }
@@ -247,32 +258,49 @@ export class WorkspaceLayout {
     split.handleMouse = this.fullscreenMouse;
     if (layoutRoot && tui.setLayoutRoot) tui.setLayoutRoot(split);
     else children?.splice(0, children.length, split);
-    const off = !layoutRoot && typeof tui.addInputListener === "function" && typeof tui.terminal.write === "function"
-      ? regularMouse(tui, e => this.mouse(e)) : undefined;
-    const offBlur = tui.addInputListener?.(data => {
-      if (data === "\x1b[O") { this.cancelSelection(); this.dragging = undefined; }
-      return undefined;
-    });
+    const off = observeMouse(tui, Boolean(layoutRoot), event => this.mouse(event), () => this.cancelGesture());
     this.release = () => {
-      offBlur?.();
-      off?.();
+      off();
       if (layoutRoot && tui.layoutRoot === split) tui.setLayoutRoot!(layoutRoot);
       else if (children?.[0] === split) children.splice(0, 1, ...chat.children);
     };
   }
 }
 
-function regularMouse(tui: TUI, send: (event: Mouse) => void) {
-  const off = tui.addInputListener(data => {
+function observeMouse(tui: TUI, fullscreen: boolean, send: (event: Mouse) => void, cancel: () => void) {
+  if (!tui.addInputListener) return () => {};
+  const regular = !fullscreen && typeof tui.terminal.write === "function";
+  const listen = (data: string) => {
+    if (data === "\x1b[O") cancel();
+    if (!regular) return;
+    if (data === "\x1b[O" || data === "\x1b[I") return { consume: true };
     const match = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
     if (!match) return;
-    const button = Number(match[1]), screenX = Number(match[2]) - 1, y = Number(match[3]) - 1;
-    const type = match[4] === "m" ? "release" : button === 32 ? "drag" : button === 0 ? "press" : "wheel";
-    if (type !== "wheel" || button === 64 || button === 65) {
-      send({ type, screenX, y, wheelDelta: type === "wheel" ? (button === 64 ? -1 : 1) : undefined });
+    const button = Number(match[1]) & ~28; // Strip Shift, Alt and Ctrl, as in fullscreen.
+    const screenX = Number(match[2]) - 1, y = Number(match[3]) - 1;
+    if (match[4] === "m") {
+      send({ type: "release", screenX, y, button: button === 1 ? "middle" : button === 2 ? "right" : "left" });
+    } else if (button === 0 || button === 32) {
+      send({ type: button ? "drag" : "press", screenX, y });
+    } else if (button === 64 || button === 65) {
+      send({ type: "wheel", screenX, y, wheelDelta: button === 64 ? -1 : 1 });
     }
     return { consume: true };
-  });
-  tui.terminal.write("\x1b[?1002h\x1b[?1006h");
-  return () => { off(); tui.terminal.write("\x1b[?1006l\x1b[?1002l"); };
+  };
+  const off = tui.addInputListener(listen);
+  // Pi 1.4 and 1.10 consume focus-out in its fullscreen listener. Observe it first,
+  // preserving the order of all other listeners and leaving the event intact.
+  const listeners = fullscreen && Reflect.get(tui, "inputListeners");
+  if (listeners instanceof Set && listeners.has(listen)) {
+    for (const listener of [...listeners]) {
+      if (listener === listen) break;
+      listeners.delete(listener);
+      listeners.add(listener);
+    }
+  }
+  if (regular) tui.terminal.write("\x1b[?1002h\x1b[?1004h\x1b[?1006h");
+  return () => {
+    off();
+    if (regular) tui.terminal.write("\x1b[?1006l\x1b[?1004l\x1b[?1002l");
+  };
 }

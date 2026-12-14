@@ -1,4 +1,20 @@
-import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
+import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+
+/** The working glyph, following Claude Code 2.1.304. */
+const SPINNER_FRAMES = ["·", "✢", "✳", "✶", "✻", "✽"] as const;
+export function spinnerGlyphAt(elapsed: number): string {
+  const eased = (1 - Math.cos(2 * Math.PI * elapsed / 2000)) / 2;
+  return SPINNER_FRAMES[Math.round(eased * (SPINNER_FRAMES.length - 1))]!;
+}
+
+/** Single-line labels from sessions and RPC events must stay inside their cells. */
+export function cleanLabel(text: string): string {
+  return stripTerminalSequences(text).replace(/\s+/g, " ").trim();
+}
+
+export function padEndVisible(text: string, width: number): string {
+  return text + " ".repeat(Math.max(0, width - visibleWidth(text)));
+}
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;

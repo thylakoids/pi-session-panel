@@ -86,6 +86,8 @@ test("late history from a previously selected launch cannot replace current text
   const deferred = Promise.withResolvers<any[]>();
   agents.feed!.history = id => id === "alpha" ? deferred.promise : Promise.resolve([{ kind: "user", text: "current-message" }]);
   panel.update(); panel.handleInput("j");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(render(), /current-message/, "beta must render even if alpha has not returned");
   deferred.resolve([{ kind: "user", text: "stale-message" }]);
   await new Promise(resolve => setImmediate(resolve));
   assert.match(render(), /current-message/);
@@ -223,4 +225,64 @@ test("Main mounts one widget for concurrent workers and removes it on settlement
   agents.updateWidget(ui);
   agents.dispose();
   assert.deepEqual(calls, ["mount", "remove", "mount", "remove"]);
+});
+
+test("an in-flight send never blocks another composer", async t => {
+  const { agents, panel, render, calls } = mount();
+  t.after(() => panel.dispose());
+  const response = Promise.withResolvers<void>();
+  agents.feed!.send = async (id, text) => {
+    calls.push([id, text]);
+    if (id === "alpha") return response.promise;
+  };
+  const key = (k: string) => panel.handleInput(k);
+  key("\r"); key("one"); key("\r");
+  key("\x1b[Z"); key("j"); key("\r"); key("two");
+  assert.match(render(), /two/);
+  key("\r");
+  assert.deepEqual(calls, [["alpha", "one"], ["beta", "two"]]);
+  response.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.doesNotMatch(render(), /Sending/);
+});
+
+test("a reply draft belongs to its own launch even when two workers reuse a request id", t => {
+  const { panel, agents, render, calls } = mount();
+  t.after(() => panel.dispose());
+  for (const agent of agents.rows) agent.question = { id: "1", method: "input", title: agent.name };
+  panel.update();
+  const key = (k: string) => panel.handleInput(k);
+  key("\r"); key("alpha-only"); key("\x1b"); key("\x1b[Z"); key("j"); key("\r");
+  assert.doesNotMatch(render(), /alpha-only/);
+  key("beta-only"); key("\r");
+  assert.deepEqual(calls, [["beta", "1", "beta-only"]]);
+});
+
+test("expired questions never send a draft left in the worker composer", t => {
+  const { panel, agents, render, calls } = mount();
+  t.after(() => panel.dispose());
+  panel.handleInput("\r"); panel.handleInput("unsent");
+  agents.rows[0]!.question = { id: "short", method: "input", title: "scope" };
+  panel.update(); panel.handleInput("\r");
+  delete agents.rows[0]!.question;
+  panel.update(); panel.handleInput("\r");
+  assert.deepEqual(calls, []);
+  assert.match(render(), /unsent/);
+});
+
+test("off-screen Agents actions reveal the selected row before opening or stopping it", t => {
+  const { agents, panel, calls, render } = mount();
+  t.after(() => panel.dispose());
+  agents.rows.push(...Array.from({ length: 8 }, (_, i) => row("more-" + i)));
+  render();
+  for (const key of ["x", "\r", "\x1b[C"]) {
+    panel.pointer(6, 2, 1);
+    assert.doesNotMatch(render(), /❯ .*alpha/);
+    panel.handleInput(key);
+    const visible = render();
+    assert.match(visible, /❯ .*alpha/);
+    assert.match(visible, /Enter chat/);
+    assert.doesNotMatch(visible, /Stop agent/);
+  }
+  assert.deepEqual(calls, []);
 });

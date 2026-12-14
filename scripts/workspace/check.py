@@ -143,7 +143,7 @@ env.update(
 )
 mode = sys.argv[1]
 assert mode in ("fullscreen", "regular")
-(agent / "settings.json").write_text(json.dumps({"tuiMode": mode}))
+(agent / "settings.json").write_text(json.dumps({"tuiMode": mode, "defaultProvider": "localtest", "defaultModel": "test"}))
 
 
 def tm(*args):
@@ -366,6 +366,44 @@ try:
     assert len(list((agent / "session-panel/registry").glob("*/record.json"))) == 1
     print("PASS dialog, resume, registry isolation")
     print("PASS layout, isolation, hidden completion, reset and independent stop", mode)
+
+    # Interrupt a remote Main with its Side focused. An injected Escape would stop Side.
+    release.clear()
+    held.clear()
+    gates["SIDE"].clear()
+    remote_file = work / "remote.jsonl"
+    remote_file.write_text("".join(json.dumps(entry) + "\n" for entry in [
+        {"type": "session", "version": 3, "id": "remote", "timestamp": "2026-01-01T00:00:00Z", "cwd": str(work)},
+        {"type": "session_info", "id": "title", "parentId": None, "name": "Remote target"},
+    ]))
+    target = tm("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "remote", "-x", "140", "-y", "32",
+                "-c", str(work), "env", "-i", *[k + "=" + v for k, v in env.items()], *base, "--session", str(remote_file))
+
+    def remote():
+        return tm("capture-pane", "-p", "-t", target)
+
+    def target_record():
+        for path in (agent / "session-panel/registry").glob("*/record.json"):
+            record = json.loads(path.read_text())
+            if record.get("sessionFile") == str(remote_file):
+                return record
+        return {}
+
+    wait(lambda _: "auto" in remote())
+    tm("send-keys", "-t", target, "MAIN_HELD_REMOTE", "Enter")
+    assert held.wait(4)
+    tm("send-keys", "-t", target, "/side SIDE_BLOCK", "Enter")
+    wait(lambda _: "Esc stop" in remote() and target_record().get("mainRun"))
+    before = target_record()
+    tm("send-keys", "-t", "test:", "C-/", "Left")
+    wait(lambda _: all(token in tm("capture-pane", "-p", "-t", "test:") for token in ("tab filter", "Remote target")))
+    tm("send-keys", "-t", "test:", "Home", "x")
+    wait(lambda _: target_record().get("background") == "Side")
+    assert target_record()["workingSince"] == before["workingSince"]
+    assert "Esc stop" in remote() and "Stopped" not in remote()
+    gates["SIDE"].set()
+    wait(lambda _: "stream_SIDE" in remote() and target_record().get("state") == "idle")
+    print("PASS remote interrupt stops only the selected Main turn", mode)
 finally:
     release.set()
     for g in gates.values():

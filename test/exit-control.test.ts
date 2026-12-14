@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { createServer, createConnection } from "node:net";
-import { createExitControl, requestExit } from "../extension/exit-control.ts";
+import { createExitControl, requestExit, requestInterrupt } from "../extension/exit-control.ts";
 import { stopRegisteredSession } from "../extension/exit.ts";
 import { writeRecord, removeRecord } from "../extension/registry.ts";
 import { rowFromRecord } from "../extension/live.ts";
@@ -136,4 +136,20 @@ test("UTF-8 session paths survive transport chunks split inside a character", as
   });
   assert.deepEqual(JSON.parse(response), { ok: true });
   assert.equal(f.shutdowns(), 1);
+});
+
+test("interrupt targets a single Main turn, never Side, the next turn or a replaced session", async t => {
+  const target = { pid: 7474, sessionFile: "test", idle: false, mainRun: "first" };
+  let stops = 0;
+  const server = await createExitControl({ target: () => target, shutdown: () => assert.fail(), interrupt: () => { stops++; } });
+  t.after(() => server.close());
+  const { registration } = server;
+  await requestInterrupt(registration, target, "first");
+  target.mainRun = "next";
+  await assert.rejects(requestInterrupt(registration, target, "first"), /no longer running/);
+  await assert.rejects(requestInterrupt(registration, { ...target, sessionFile: "replaced" }, "next"), /changed/);
+  await assert.rejects(requestInterrupt({ ...registration, token: "stale" }, target, "next"), /instance changed/);
+  target.mainRun = "";
+  await assert.rejects(requestInterrupt(registration, target, "next"), /no longer running/);
+  assert.equal(stops, 1);
 });

@@ -1,16 +1,14 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { isKeyRelease, isKeyRepeat, matchesKey, stripTerminalSequences, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
-import { active, type Agents, type AgentRow } from "./agents.ts";
+import { isKeyRelease, isKeyRepeat, matchesKey, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { active, agentStatus, type Agents, type AgentRow } from "./agents.ts";
 import { isFocusToggle } from "./editor.ts";
 import { ConversationView } from "./conversation.ts";
-import { formatElapsed } from "./format.ts";
-import { spinnerGlyphAt } from "./panel.ts";
+import { cleanLabel as clean, padEndVisible as pad } from "./format.ts";
 import type { ChatLine, SideThread } from "./side.ts";
 
 export type Tab = "side" | "agents";
-const clean = (s: string) => stripTerminalSequences(s).replace(/[\r\n\t]+/g, " ");
-const icons = { starting: "◌", waiting: "?", finishing: "…", failed: "!", done: "✓", interrupted: "■" };
-const pad = (s: string, n: number) => s + " ".repeat(Math.max(0, n - visibleWidth(s)));
+type Reply = { id: string; requestId: string; index: number; input: ConversationView };
+const optionsFor = (q: AgentRow["question"]) => q?.method === "confirm" ? ["Deny", "Allow"] : q?.options;
 
 /** One sidebar per Main. Never bind an in-progress gesture or an approval to a new launch. */
 export class RightPanel {
@@ -27,20 +25,18 @@ export class RightPanel {
   private readonly drafts = new Map<string, ConversationView>();
   private selected?: string;
   private selectedName?: string;
-  private readonly answers = new Map<string, ConversationView>();
+  private readonly answers = new Map<string, Reply>();
   private detail = false;
   private first = 0;
   private followSelection = true;
   private hits = new Map<number, string>();
   private lines: ChatLine[] = [];
-  private historyId?: string;
-  private loadedTerminal = false;
-  private reading = false;
-  private dirty = false;
-  private sending = false;
+  private loaded: "empty" | "live" | "terminal" = "empty";
+  private reading?: { dirty: boolean };
+  private readonly pending = new Set<string>();
   private error = "";
   private confirm?: string;
-  private replying?: { id: string; requestId: string; index: number; input: ConversationView };
+  private replying?: Reply;
   private pastedTo?: ConversationView | null;
   private width = 0;
   private readonly ctx: ExtensionContext;
@@ -64,21 +60,26 @@ export class RightPanel {
   }
   get hasSideDraft() { return this.sideView.hasDraft; }
   get hasDraft() {
-    return this.sideView.hasDraft || [...this.answers.values(), ...this.drafts.values()].some(d => d.hasDraft);
+    return this.sideView.hasDraft || [...this.answers.values()].some(r => r.input.hasDraft) || [...this.drafts.values()].some(d => d.hasDraft);
   }
   get visible() { return Boolean(this.close); }
+  private get sending() { return !!this.selected && this.pending.has(this.selected); }
   private get row() { return this.agents.rows.find(row => row.id === this.selected); }
+  private get reply() {
+    const reply = this.replying;
+    return reply && reply.id === this.selected && reply.requestId === this.row?.question?.id ? reply : undefined;
+  }
   private get view() {
     if (this.tab === "side") return this.sideView;
-    if (this.replying) return this.replying.input;
-    return this.row && this.drafts.get(this.row.name);
+    const row = this.row;
+    return this.reply?.input ?? (row && this.drafts.get(row.name));
   }
   private get composer() {
     if (this.tab === "side") return this.sideView;
     const row = this.row;
     if (!this.detail || !row || row.readOnly) return;
     if (!row.question) return this.drafts.get(row.name);
-    if (row.question.method === "input" || row.question.method === "editor") return this.replying?.input;
+    if (row.question.method === "input" || row.question.method === "editor") return this.reply?.input;
   }
   // Legacy terminals do not report key-up. Keep a repeated Ctrl+D from quitting Main.
   consumeHideRepeat(data: string) {
@@ -96,8 +97,7 @@ export class RightPanel {
     this.close = undefined;
     this.pastedTo = undefined;
     this.setFocused(false);
-    this.lines = [];
-    this.historyId = undefined;
+    this.resetHistory();
     this.changed();
   }
   setFocused(value: boolean) {
@@ -108,7 +108,7 @@ export class RightPanel {
   invalidate() {
     this.sideView.invalidate();
     for (const v of this.drafts.values()) v.invalidate();
-    this.replying?.input.invalidate();
+    for (const reply of this.answers.values()) reply.input.invalidate();
   }
   show(tab: Tab, name?: string) {
     this.tab = tab;
@@ -117,15 +117,23 @@ export class RightPanel {
     this.error = "";
     if (tab === "agents") {
       const requested = this.agents.rows.find(row => row.name === name);
-      this.choose(requested ?? this.row ?? this.agents.rows.find(active) ?? this.agents.rows[0], Boolean(requested));
-    }
+      this.choose(requested ?? this.row ?? this.preferred(), Boolean(requested));
+    } else this.resetHistory();
     this.update();
+  }
+  private preferred() {
+    const rows = this.agents.rows;
+    return rows.find(r => r.question) ?? rows.find(active) ?? rows[0];
+  }
+  private resetHistory() {
+    this.reading = undefined;
+    this.loaded = "empty";
+    this.lines = [];
   }
   private choose(row: AgentRow | undefined, detail: boolean) {
     this.followSelection = true;
     if (this.selected !== row?.id) {
-      this.lines = [];
-      this.historyId = undefined;
+      this.resetHistory();
       this.replying = undefined;
       this.error = "";
       this.selected = row?.id;
@@ -138,55 +146,61 @@ export class RightPanel {
     }
   }
   update() {
-    for (const id of this.answers.keys()) {
-      if (!this.agents.rows.some(row => row.question?.id === id)) this.answers.delete(id);
+    for (const [id, reply] of this.answers) {
+      if (!this.agents.rows.some(row => row.id === id && row.question?.id === reply.requestId)) this.answers.delete(id);
     }
-    if (this.replying && (this.row?.id !== this.replying.id || this.row?.question?.id !== this.replying.requestId)) this.replying = undefined;
+    if (this.replying && !this.reply) {
+      // An expired prompt must not turn the next Enter into a send to the worker.
+      if (!this.sending && !this.row?.question) this.detail = false;
+      this.replying = undefined;
+    }
     if (this.confirm && (!this.row || !active(this.row))) this.confirm = undefined;
     if (!this.close) return;
     if (this.tab === "agents") {
       if (!this.row) {
         const replacement = this.agents.rows.find(r => r.name === this.selectedName);
-        this.choose(replacement ?? this.agents.rows.find(active) ?? this.agents.rows[0], Boolean(replacement && this.detail && this.sending));
+        this.choose(replacement ?? this.preferred(), Boolean(replacement && this.detail && this.sending));
       }
       void this.load();
     }
     this.changed();
   }
   private async load() {
-    if (this.reading) { this.dirty = true; return; }
-    const id = this.selected, feed = this.agents.feed;
-    if (!id || !feed || (this.historyId === id && this.row && !active(this.row) && this.loadedTerminal)) return;
-    const terminal = !!this.row && !active(this.row);
-    this.reading = true;
+    const row = this.row, feed = this.agents.feed;
+    if (!row || !feed || this.loaded === "terminal") return;
+    if (this.reading) { this.reading.dirty = true; return; }
+    // Coalesce updates for one selection. Moving away detaches that read immediately,
+    // so a slow history cannot delay or replace the newly selected conversation.
+    const read = this.reading = { dirty: false };
     try {
-      const lines = await feed.history(id);
-      if (this.close && this.selected === id && this.tab === "agents") {
-        this.lines = lines.map((line, i) => {
-          const old = this.lines[i];
-          return old?.kind === line.kind && old.text === line.text ? old : line;
-        });
-        this.loadedTerminal = terminal;
-        this.historyId = id;
+      const lines = await feed.history(row.id);
+      if (this.reading !== read || !this.row) return;
+      this.lines = lines.map((line, i) => {
+        const old = this.lines[i];
+        return old?.kind === line.kind && old.text === line.text ? old : line;
+      });
+      this.loaded = active(row) ? "live" : "terminal";
+    } catch (error) {
+      if (this.reading === read) this.error = String(error);
+    } finally {
+      if (this.reading === read) {
+        this.reading = undefined;
+        this.changed();
+        if (read.dirty) void this.load();
       }
-    } catch (e) { if (id === this.selected) this.error = String(e); }
-    finally {
-      this.reading = false;
-      this.changed();
-      if (this.dirty && this.close && this.tab === "agents") { this.dirty = false; void this.load(); }
     }
   }
   private async action(id: string, run: () => Promise<void>, text?: string) {
-    if (this.sending || this.selected !== id) return;
+    if (this.pending.has(id) || this.selected !== id) return;
     const draft = this.view;
-    this.sending = true;
+    this.pending.add(id);
     this.error = "";
     try { await run(); }
     catch (error) {
       if (draft && text && !draft.hasDraft) draft.editor.setText(text);
-      if (id === this.selected) this.error = String(error);
-      else this.ctx.ui.notify(String(error), "error");
-    } finally { this.sending = false; this.update(); }
+      if (this.close && this.tab === "agents" && id === this.selected) this.error = String(error);
+      else if (this.agents.feed) this.ctx.ui.notify(String(error), "error");
+    } finally { this.pending.delete(id); this.update(); }
   }
   private send(text: string) {
     const row = this.row, feed = this.agents.feed;
@@ -195,20 +209,22 @@ export class RightPanel {
   }
   private startReply(row: AgentRow) {
     const q = row.question!;
-    let input = this.answers.get(q.id);
-    if (!input) {
-      input = this.createView(s => this.answer(s));
+    let reply = this.answers.get(row.id);
+    if (reply?.requestId !== q.id) {
+      const input = this.createView(s => this.answer(s));
       if (q.method === "editor" && q.message) input.editor.setText(q.message);
-      this.answers.set(q.id, input);
+      reply = { id: row.id, requestId: q.id, index: 0, input };
+      this.answers.set(row.id, reply);
     }
-    this.replying = { id: row.id, requestId: q.id, index: 0, input };
+    reply.index = 0;
+    this.replying = reply;
   }
   private answer(value: string | boolean | null) {
-    const reply = this.replying, feed = this.agents.feed;
-    if (!reply || !feed || this.row?.question?.id !== reply.requestId) return;
+    const reply = this.reply, feed = this.agents.feed;
+    if (!reply || !feed) return;
     void this.action(reply.id, async () => {
       await feed.respond(reply.id, reply.requestId, value);
-      this.answers.delete(reply.requestId);
+      if (this.answers.get(reply.id) === reply) this.answers.delete(reply.id);
       if (this.replying === reply) this.replying = undefined;
     }, typeof value === "string" ? value : undefined);
   }
@@ -255,13 +271,14 @@ export class RightPanel {
     const view = this.view, composer = this.composer;
     if (this.pastedTo !== undefined || data.includes("\x1b[200~")) {
       this.confirm = undefined;
-      this.pastedTo ??= composer ?? null;
+      if (this.pastedTo === undefined) this.pastedTo = composer ?? null;
       this.pastedTo?.editor.handleInput(data);
       if (data.includes("\x1b[201~")) this.pastedTo = undefined;
       return;
     }
     const row = this.row;
-    if (isKeyRepeat(data) && (matchesKey(data, "tab") || matchesKey(data, "return"))) return;
+    const enter = matchesKey(data, "return");
+    if (isKeyRepeat(data) && (enter || matchesKey(data, "tab") || matchesKey(data, "shift+tab"))) return;
     if (isFocusToggle(data)) { if (!isKeyRepeat(data)) this.main(); return; }
     if (matchesKey(data, "escape")) {
       if (isKeyRepeat(data)) return;
@@ -295,6 +312,11 @@ export class RightPanel {
     if (matchesKey(data, "tab") && this.agents.feed && !this.replying && !composer?.hasDraft) {
       this.show(this.tab === "agents" ? "side" : "agents"); return;
     }
+    const open = list && (enter || matchesKey(data, "right"));
+    if (list && !this.followSelection && (matchesKey(data, "x") || open)) {
+      this.followSelection = true;
+      if (![...this.hits.values()].includes(this.selected ?? "")) return;
+    }
     if (list && matchesKey(data, "x")) {
       if (!isKeyRepeat(data)) this.stop();
       return;
@@ -304,32 +326,33 @@ export class RightPanel {
     if (matchesKey(data, "pageUp")) { view?.scroll(-view.page); return; }
     if (matchesKey(data, "pageDown")) { view?.scroll(view.page); return; }
     if (this.tab === "agents") {
-      if (!row || this.sending) return;
+      if (!row) return;
       const q = row.question;
+      if (this.replying && !this.reply) { this.update(); return; }
       if (this.replying && q) {
-        const choices = q.method === "confirm" ? [false, true] : q.options;
+        const choices = optionsFor(q);
         if (choices?.length) {
           if (matchesKey(data, "up")) this.replying.index = Math.max(0, this.replying.index - 1);
           if (matchesKey(data, "down")) this.replying.index = Math.min(choices.length - 1, this.replying.index + 1);
-          if (matchesKey(data, "return") && !isKeyRepeat(data)) this.answer(choices[this.replying.index]!);
+          if (enter) this.answer(q.method === "confirm" ? this.replying.index === 1 : choices[this.replying.index]!);
           return;
         }
-      } else if (!this.detail) {
+      } else if (list) {
         if (matchesKey(data, "up") || matchesKey(data, "k")) this.move(-1);
         if (matchesKey(data, "down") || matchesKey(data, "j")) this.move(1);
-        if (matchesKey(data, "return") || matchesKey(data, "right")) {
+        if (open) {
           this.detail = true;
           if (q) this.startReply(row);
         }
         return;
       } else if (row.readOnly) return;
       else if (q) {
-        if (matchesKey(data, "return") && !isKeyRepeat(data)) this.startReply(row);
+        if (enter) this.startReply(row);
         return;
       }
     }
     if (composer) {
-      composer.editor.disableSubmit = this.tab === "side" ? this.side.busy : this.sending;
+      composer.editor.disableSubmit = this.tab === "side" ? this.side.busy : this.sending || row?.state === "finishing";
       composer.editor.handleInput(data);
     }
   }
@@ -346,9 +369,8 @@ export class RightPanel {
     const now = Date.now();
     for (const row of rows.slice(this.first, this.first + count)) {
       const chosen = row.id === this.selected;
-      const glyph = row.question ? "?" : row.state === "running" ? spinnerGlyphAt(now) : icons[row.state];
-      const status = row.question ? "input" : row.state === "running" ? formatElapsed(now - row.startedAt) : row.state;
-      const color = row.state === "failed" ? "error" : row.question || row.state === "waiting" ? "warning" : active(row) ? "accent" : "muted";
+      const { glyph, color, elapsed, state } = agentStatus(row, now);
+      const status = state === "running" ? elapsed : row.question ? "input" : state;
       const prefix = chosen && !this.detail && this.focused ? "❯ " : "  ";
       const name = truncateToWidth(clean(row.name), Math.max(1, inner - 5 - status.length), "…");
       const line = pad(prefix + theme.fg(color, glyph) + " " + (chosen ? theme.bold(name) : name), inner - status.length) + theme.fg(color, status);
@@ -361,6 +383,22 @@ export class RightPanel {
       }
     }
     return result;
+  }
+
+  private agentHint(row: AgentRow | undefined, reply: Reply | undefined, draft: boolean) {
+    if (!this.focused) return "Ctrl+/ agents";
+    if (!row) return "Tab side · q hide";
+    if (this.confirm === row.id) return "Stop agent? " + (this.detail ? "Ctrl+C" : "x") + " again · Esc cancel";
+    if (!this.detail) return row.question ? "Enter to answer · ↑↓ select" : "↑↓ select · Enter chat · q hide";
+    if (this.sending) return "Sending…";
+    if (reply) return "Enter reply · Ctrl+C " + (draft ? "clear" : "decline");
+    if (row.question) return "Enter to answer · ⇧Tab list";
+    if (row.state === "finishing") return "Finishing… · ⇧Tab list";
+    if (row.readOnly) return "Read-only history · ⇧Tab list";
+    if (row.state === "interrupted") return "Enter resumes interrupted agent";
+    const send = active(row) ? "Enter steer" : "Enter resume";
+    const control = draft ? " · Ctrl+C clear" : active(row) ? " · Ctrl+C stop" : "";
+    return send + control + " · ⇧Tab list";
   }
 
   render(theme: Theme, width: number, height: number): string[] {
@@ -376,10 +414,11 @@ export class RightPanel {
     if (agents && !this.replying) lines.push(...this.list(theme, inner, height));
     const view = this.view;
     const q = row?.question;
-    const reply = agents && q && this.replying?.requestId === q.id ? this.replying : undefined;
-    const choices = q?.method === "confirm" ? ["Deny", "Allow"] : q?.options;
-    const compose = Boolean(this.composer);
-    const draft = compose && view?.hasDraft;
+    const reply = agents ? this.reply : undefined;
+    const choices = optionsFor(q);
+    const composer = this.composer;
+    const draft = Boolean(composer?.hasDraft);
+    const compose = Boolean(composer);
     if (view) view.editor.focused = compose && this.focused;
     let hint = "", info = "";
     if (agents) {
@@ -389,14 +428,7 @@ export class RightPanel {
         if (q && !reply) lines.push(theme.fg("warning", clean(q.title)));
         info = [row.workflow ? "workflow" : "worker", row.model].filter(Boolean).join(" · ");
       }
-      hint = !this.focused ? "Ctrl+/ agents"
-        : this.confirm && this.confirm === row?.id ? (this.detail ? "Stop agent? Ctrl+C again" : "Stop agent? x again") + " · Esc cancel"
-        : this.sending ? "Sending…" : reply ? (draft ? "Enter reply · Ctrl+C clear" : "Enter reply · Ctrl+C decline")
-        : !row ? "Tab side · q hide" : q ? (this.detail ? "Enter to answer · ⇧Tab list" : "Enter to answer · ↑↓ select")
-        : !this.detail ? "↑↓ select · Enter chat · q hide"
-        : row.readOnly ? "Read-only history · ⇧Tab list"
-        : row.state === "interrupted" ? "Enter resumes interrupted agent"
-        : (active(row) ? "Enter steer" : "Enter resume") + (draft ? " · Ctrl+C clear" : active(row) ? " · Ctrl+C stop" : "") + " · ⇧Tab list";
+      hint = this.agentHint(row, reply, draft);
     } else {
       hint = !this.focused ? (this.side.busy ? "Working…  Ctrl+/ side" : "Ctrl+/ side")
         : this.side.busy ? "Esc stop · Ctrl+/ main"
@@ -405,7 +437,7 @@ export class RightPanel {
     }
     const room = height - lines.length - 2;
     if (room > 0 && view) {
-      const empty = agents ? [theme.fg("dim", this.historyId === row?.id ? "No messages yet." : "Loading…")]
+      const empty = agents ? [theme.fg("dim", this.loaded === "empty" ? "Loading…" : "No messages yet.")]
         : ["", theme.fg("muted", "Ask about this conversation."), "", theme.fg("dim", "Answers stay here.")];
       let messages = agents ? this.lines : this.side.lines;
       if (q && reply) {
