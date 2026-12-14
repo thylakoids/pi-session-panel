@@ -43,7 +43,6 @@ export class RightPanel {
   private replying?: { id: string; requestId: string; index: number; input: ConversationView };
   private pastedTo?: ConversationView | null;
   private width = 0;
-  private timer?: ReturnType<typeof setInterval>;
   private readonly ctx: ExtensionContext;
 
   constructor(tui: TUI, theme: Theme, ctx: ExtensionContext, side: SideThread, agents: Agents,
@@ -97,8 +96,6 @@ export class RightPanel {
     this.close = undefined;
     this.pastedTo = undefined;
     this.setFocused(false);
-    if (this.timer) clearInterval(this.timer);
-    this.timer = undefined;
     this.lines = [];
     this.historyId = undefined;
     this.changed();
@@ -154,9 +151,6 @@ export class RightPanel {
       }
       void this.load();
     }
-    const animate = this.tab === "agents" && this.agents.rows.some(active);
-    if (animate && !this.timer) this.timer = setInterval(this.changed, 120);
-    if (!animate && this.timer) { clearInterval(this.timer); this.timer = undefined; }
     this.changed();
   }
   private async load() {

@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { Agents, summary, type AgentRow, type AgentFeed } from "../extension/agents.ts";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { Agents, renderAgentStatus, type AgentRow, type AgentFeed } from "../extension/agents.ts";
 import { RightPanel } from "../extension/right.ts";
 
 const row = (id: string): AgentRow => ({ id, name: id, task: id, startedAt: Date.now(), state: "running" });
@@ -22,7 +22,7 @@ test("feed connects in either order, protects pending delivery immediately and r
     const opened: unknown[] = [];
     agents.connect({ events } as any, () => busy.push(agents.busy), name => opened.push(name));
     bus.emit("workspace:ready", feed);
-    assert.equal(summary(agents.rows), "1 running");
+    assert.equal(agents.busy, true);
     snapshot.rows[0]!.state = "done";
     snapshot.pending = 1;
     notify!();
@@ -174,4 +174,53 @@ test("focus clicks cannot hide the right pane, change tabs or open an agent edit
   assert.equal(panel.tab, "side");
   panel.pointer(45, 0);
   assert.deepEqual(calls, ["hide"]);
+});
+
+test("Main shows live elapsed time and RPC state only, with bounded lines and no control sequences", () => {
+  const worker = { ...row("研发\n任务\x1b[31m"), task: "secret prompt", startedAt: 0, detail: "read" };
+  const ask = { ...row("approval"), question: { id: "q", method: "input" as const, title: "private question" } };
+  const lines = renderAgentStatus(theme, [worker, ask], 60, 32, 788000).join("\n");
+  assert.match(lines, /Subagents · 1 running · 1 waiting/);
+  assert.match(lines, /13:08  研发 任务 +read/);
+  assert.match(lines, /\? 00:00  approval +Waiting for you/);
+  assert.doesNotMatch(lines, /secret|private|\x1b/);
+  for (const width of [1, 12, 24, 48, 90]) {
+    const small = renderAgentStatus(theme, [worker, row("other"), ask], width, 12);
+    assert.equal(small.length, 3);
+    assert.ok(small.every(line => visibleWidth(line) <= width));
+    if (width >= 48) {
+      assert.match(small[1]!, /approval/);
+      assert.match(small[2]!, /\+2 more/);
+    }
+  }
+});
+
+test("Main mounts one widget for concurrent workers and removes it on settlement or shutdown", t => {
+  const agents = new Agents();
+  t.after(() => agents.dispose());
+  const calls: string[] = [];
+  let widget: any;
+  const ui = { setWidget(key: string, build?: Function, options?: any) {
+    assert.equal(key, "subagent-status");
+    if (build) assert.equal(options.placement, "aboveEditor");
+    calls.push(build ? "mount" : "remove");
+    widget?.dispose();
+    widget = build?.({ terminal: { rows: 32 }, requestRender() {} }, theme);
+  } } as any;
+  agents.rows = [{ ...row("previous"), state: "failed" }];
+  agents.updateWidget(ui);
+  assert.deepEqual(calls, []);
+  agents.rows.push(row("alpha"), row("beta"));
+  agents.updateWidget(ui);
+  assert.match(widget.render(72).join("\n"), /alpha[\s\S]*beta/);
+  agents.rows[1]!.state = "done";
+  agents.updateWidget(ui);
+  assert.doesNotMatch(widget.render(72).join("\n"), /alpha|previous/);
+  agents.rows[2]!.state = "interrupted";
+  agents.updateWidget(ui);
+  assert.deepEqual(calls, ["mount", "remove"]);
+  agents.rows.push(row("resumed"));
+  agents.updateWidget(ui);
+  agents.dispose();
+  assert.deepEqual(calls, ["mount", "remove", "mount", "remove"]);
 });

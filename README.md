@@ -31,7 +31,7 @@ pi install ~/Agent/pi-session-panel
 
 跨栏时，第一下点击只切换焦点，点会话或任务行会同时选中该行。栏内已有焦点时，单击或按 Enter 打开选中项。点击当前会话会留在 Sessions。标签和隐藏按钮也遵循先聚焦再操作的规则，滚轮和拖动分隔线不改变焦点。
 
-隐藏不打断任务。右栏隐藏时，底部显示 Side 和 Agents 的活动摘要。Main 的 **→** 保留原生编辑行为。部分终端将 `Ctrl+/` 和撤销键编码为相同字节，右栏展开时优先切焦点。
+隐藏不打断任务。Side 在后台生成时，底部显示活动提示。Main 的 **→** 保留原生编辑行为。部分终端将 `Ctrl+/` 和撤销键编码为相同字节，右栏展开时优先切焦点。
 
 - 右栏编辑时，`Ctrl+C` 优先清草稿，`Ctrl+D` 删除光标处的字符。空编辑框按 `Ctrl+D` 收起后会短暂拦截连按，避免意外退出 Main。
 - `Esc` 不隐藏侧栏。它取消当前编辑或确认，在 Main 和 Side 生成时只打断聚焦的对话。Side 空编辑框也可按 `Ctrl+C` 停止生成。
@@ -45,6 +45,8 @@ pi install ~/Agent/pi-session-panel
 Side 继承首次提问时的工作目录、模型和推理强度。只使用 Main 直接启用的 read、grep、find、ls，不启用 MCP、codemode 或子代理。没有交集时只问答。只支持能从 Pi 配置独立解析的模型，不自动切换 provider。Side 会产生独立请求及用量，不保证共享提示缓存。
 
 ### Agents
+
+有子代理运行时，Main 输入框上方显示 Subagents，每个活动任务一行，包含耗时、名称、工具或等待状态。需要你回答时显示 `? Waiting for you`，用 `/subagent` 查看并回答。高度不足时优先显示等待中的任务，最多显示六行。任务结束后对应行消失，历史保留在 Agents。
 
 配合 [pi-interactive-subagents](https://github.com/thylakoids/pi-interactive-subagents) 的 RPC 版本使用。未安装时仍可使用 Sessions 和 Side。单个工作空间不需要 tmux。
 

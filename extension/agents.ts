@@ -1,4 +1,6 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { spinnerGlyphAt } from "./panel.ts";
 import type { ChatLine } from "./side.ts";
 
 /** The runtime owns launches. Names are for display; actions always carry the observed launch id. */
@@ -28,12 +30,38 @@ export function active(row: AgentRow) {
   return ["starting", "running", "waiting", "finishing"].includes(row.state);
 }
 
-export function summary(rows: AgentRow[], pending = 0): string {
-  const live = rows.filter(active);
-  if (!live.length) return pending ? "pending" : "";
-  const waiting = live.filter(row => row.question || row.state === "waiting").length;
-  return [live.length > waiting && (live.length - waiting) + " running", waiting && waiting + " waiting",
-    rows.length > live.length && (rows.length - live.length) + " closed"].filter(Boolean).join(" · ");
+const waiting = (row: AgentRow) => row.state === "waiting" || Boolean(row.question);
+const label = (text: string) => stripTerminalSequences(text).replace(/\s+/g, " ").trim();
+
+/** Only active launches belong above Main. Keep user prompts and tool arguments in the detail view. */
+export function renderAgentStatus(theme: Theme, live: AgentRow[], width: number, height: number, now = Date.now()): string[] {
+  if (!live.length || width < 1) return [];
+  const count = Math.min(6, Math.max(1, Math.floor(height / 4) - 2));
+  const blocked = live.filter(waiting);
+  const shown = live.length <= count ? live : [...blocked, ...live.filter(r => !waiting(r))].slice(0, count);
+  const counts = [live.length > blocked.length && (live.length - blocked.length) + " running",
+    blocked.length && blocked.length + " waiting"].filter(Boolean).join(" · ");
+  const border = (s: string) => theme.fg("borderMuted", s);
+  const title = "╭─ Subagents · " + counts;
+  const hint = width >= visibleWidth(title) + 16 ? " /subagent " : "";
+  const lines = [border(truncateToWidth(title + " " + "─".repeat(Math.max(0, width - visibleWidth(title + hint) - 2)) + hint + "╮", width, "…"))];
+  for (const row of shown) {
+    const seconds = Math.max(0, Math.floor((now - row.startedAt) / 1000));
+    const elapsed = String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
+    const glyph = waiting(row) ? theme.fg("warning", "?") : theme.fg("accent", spinnerGlyphAt(now));
+    const prefix = border("│ ") + glyph + " " + theme.fg("dim", elapsed) + "  ";
+    const detail = row.question ? "Waiting for you" : row.state === "running" || row.state === "waiting"
+      ? label(row.detail || row.state) : row.state;
+    const room = Math.max(0, width - visibleWidth(prefix) - 2);
+    const status = truncateToWidth(detail, Math.max(0, Math.min(room - 10, Math.floor(room / 2))), "…");
+    const name = truncateToWidth(label(row.name), Math.max(0, room - visibleWidth(status) - 1), "…");
+    const gap = " ".repeat(Math.max(0, room - visibleWidth(name + status)));
+    const line = prefix + name + gap + theme.fg(waiting(row) ? "warning" : "muted", status) + border(" │");
+    lines.push(truncateToWidth(line, width, ""));
+  }
+  const extra = live.length > count ? "╰─ +" + (live.length - count) + " more " : "╰";
+  lines.push(border(truncateToWidth(extra + "─".repeat(Math.max(0, width - extra.length - 1)) + "╯", width, "")));
+  return lines;
 }
 
 /** One subscription, no disk polling. Read only the displayed conversation and coalesce stream bursts. */
@@ -41,11 +69,28 @@ export class Agents {
   feed?: AgentFeed;
   rows: AgentRow[] = [];
   pending = 0;
+  private live: AgentRow[] = [];
+  private removeWidget?: () => void;
   private unsubscribe?: () => void;
   private offs: (() => void)[] = [];
   private refresh?: ReturnType<typeof setTimeout>;
   private changed = () => {};
   get busy() { return this.pending > 0 || this.rows.some(active); }
+
+  updateWidget(ui: ExtensionContext["ui"]) {
+    this.live = this.rows.filter(active);
+    if (this.live.length && !this.removeWidget) {
+      ui.setWidget("subagent-status", (tui, theme) => {
+        const timer = setInterval(() => tui.requestRender(), 120);
+        this.removeWidget = () => ui.setWidget("subagent-status", undefined);
+        return {
+          render: width => renderAgentStatus(theme, this.live, width, tui.terminal.rows),
+          invalidate() {},
+          dispose: () => { clearInterval(timer); this.removeWidget = undefined; },
+        };
+      }, { placement: "aboveEditor" });
+    } else if (!this.live.length) this.removeWidget?.();
+  }
 
   connect(pi: ExtensionAPI, changed: () => void, show: (name?: string) => void) {
     if (!pi.events) return;
@@ -78,6 +123,8 @@ export class Agents {
     this.pending = snapshot.pending;
   }
   dispose() {
+    this.removeWidget?.();
+    this.live = [];
     for (const off of this.offs.splice(0)) off();
     this.unsubscribe?.();
     this.unsubscribe = undefined;

@@ -7,7 +7,7 @@ import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { createGestureEditor } from "./editor.ts";
 import { WorkspaceLayout } from "./sidebar.ts";
 import { RightPanel, type Tab } from "./right.ts";
-import { Agents, summary } from "./agents.ts";
+import { active, Agents } from "./agents.ts";
 import { sideHistory, SideThread } from "./side.ts";
 import { SessionsPanel } from "./panel.ts";
 import { discardEmptySession, closedScanDir, insertClosed, scanClosed, sessionFileId, type ClosedIndex } from "./closed.ts";
@@ -199,12 +199,11 @@ export default function (pi: ExtensionAPI) {
     && !context.hasPendingMessages?.() && !context.ui.getEditorText?.();
   const updateStatus = () => {
     const shown = right?.visible ? right.tab : undefined;
-    const tasks = shown === "agents" ? "" : summary(agents.rows, agents.pending);
     const next = [side?.busy && shown !== "side" && "Side working · /side",
-      tasks && "Agents · " + tasks + "  /subagent"].filter(Boolean).join("  ");
+      agents.pending && !agents.rows.some(active) && "Agents pending · /subagent"].filter(Boolean).join("  ");
     if (next !== status) {
       status = next;
-      ctx?.ui.setStatus?.("workspace-agents", next || undefined);
+      ctx?.ui.setStatus?.("workspace-activity", next || undefined);
     }
   };
   const refreshRight = () => {
@@ -491,6 +490,7 @@ export default function (pi: ExtensionAPI) {
     if (context.mode !== "tui") return;
     agents.connect(pi, () => {
       syncActivity();
+      agents.updateWidget(context.ui);
       right?.update();
       if (!right?.visible) updateStatus();
     }, name => showRight(context, "agents", name));

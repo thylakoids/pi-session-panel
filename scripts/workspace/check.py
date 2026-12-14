@@ -202,6 +202,11 @@ try:
         tm("send-keys", "/subagent worker WORKER_" + tag, "Enter")
         wait(lambda s: "Agents " + str(i+1) in s and "stream_" in s and len(requests) == i+2)
         tm("send-keys", "Left")
+    def status_lines(s):
+        return [line for line in s.splitlines() if "╭─ Subagents" in line or ("│ " in line and "worker" in line and "running" in line)]
+
+    s = wait(lambda s: "Subagents · 2 running" in s and len(status_lines(s)) == 3)
+    print("Main widget", *status_lines(s), sep="\n")
     tm("send-keys", "/side SIDE_BLOCK", "Enter")
     wait(lambda s: "stream_" in s and len(requests) == 4)
     side = requests[-1]
@@ -245,9 +250,9 @@ try:
     print(s[:900])
     assert not release.is_set()
     gates["BETA"].set()
-    wait(lambda s: "1 running" in s and "1 closed" in s)
+    wait(lambda s: "Subagents · 1 running" in s and len(status_lines(s)) == 2)
     gates["ALPHA"].set()
-    wait(lambda s: "1 running" not in s and "right-draft" in s and "main-draft" in s)
+    wait(lambda s: "╭─ Subagents" not in s and "right-draft" in s and "main-draft" in s)
     release.set()
     wait(lambda s: all("stream_" + n in str(requests[-1]["messages"]) for n in ("ALPHA", "BETA")))
     out = json.dumps(requests[-1]["messages"])
@@ -330,7 +335,7 @@ try:
     wait(lambda s: "Stopped" in s and "Idle  1" in s)
     assert tm("list-panes", "-a", "-F", "#{pane_id}").count("%") == 1
     tm("send-keys", "Left", "/subagent worker CHECK_DIALOG", "Enter")
-    wait(lambda s: "Private operation" in s and "Enter to answer" in s)
+    wait(lambda s: "Private operation" in s and "Enter to answer" in s and "Waiting for you" in s)
     tm("send-keys", "C-/")
     wait(lambda s: "Ctrl+/ agents" in s)
     tm("send-keys", "/side clear", "Enter")
