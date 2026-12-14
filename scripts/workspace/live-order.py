@@ -138,10 +138,6 @@ def jump(source, dest, *, from_main=False, update=None):
     p = panes[source]
     hint = "← sessions" if from_main else "tab filter"
     wait(lambda: hint in screen(p) and dest in order(p))
-    if from_main:
-        click_row(p, dest)
-        wait(lambda: "❯ ○ " + dest in screen(p))
-        assert tm("list-clients", "-F", "#{pane_id}") == p
     if update:
         update()
     click_row(p, dest)
@@ -201,8 +197,7 @@ try:
 
     # In-place resume replaces the extension and must restore real keyboard focus.
     p = panes["Alpha"]
-    tm("send-keys", "-t", p, "Left")
-    wait(lambda: "tab filter" in screen(p) and "· Archive" in screen(p))
+    wait(lambda: "← sessions" in screen(p) and "· Archive" in screen(p))
     click_row(p, "Archive")
     wait(lambda: "Sample Archive" in screen(p) and "❯ ● Archive" in screen(p))
     tm("send-keys", "-t", p, "Right")
@@ -212,8 +207,6 @@ try:
     # A Main draft forces a parallel resume. The new Pi must also focus its list.
     tm("send-keys", "-t", p, "keep-draft")
     wait(lambda: "keep-draft" in screen(p) and "· Alpha" in screen(p))
-    click_row(p, "Alpha")
-    wait(lambda: "❯ · Alpha" in screen(p))
     click_row(p, "Alpha")
     wait(lambda: tm("list-clients", "-F", "#{pane_id}") != p)
     target = tm("list-clients", "-F", "#{pane_id}")

@@ -119,22 +119,19 @@ test("drag breakpoint preserves the same selection, pointer targets and focus cu
   assert.equal(instance.selectedKey(), "two");
 });
 
-test("focus clicks select without opening, and the current session stays in the list", async () => {
+test("one click opens a different session and clicking the current session stays in the list", async () => {
   const rows = [row({ current: true, name: "Here" }), row({ key: "live:2", name: "Other" })];
   const { instance, calls } = panel(() => rows);
   const frame = () => instance.render(theme, 42, 16);
   const here = frame().findIndex(line => line.includes("Here"));
   const other = frame().findIndex(line => line.includes("Other"));
-  await instance.pointer(6, other, 0, true);
+  await instance.pointer(6, other);
+  assert.deepEqual(calls, ["focus"]);
   assert.equal(instance.selectedKey(), "live:2");
   assert.match(frame()[other]!, /❯ ○ Other/);
   await instance.pointer(6, here + 1);
   assert.equal(instance.selectedKey(), "live:1");
   assert.match(frame()[here]!, /❯ ● Here/);
-  assert.deepEqual(calls, []);
-  await instance.pointer(frame()[1]!.indexOf("Closed"), 1, 0, true);
-  assert.equal(instance.position().filter, 0);
-  await instance.pointer(6, other);
   assert.deepEqual(calls, ["focus"]);
 });
 

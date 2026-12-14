@@ -94,9 +94,8 @@ for (const fullscreen of [true, false]) {
     mouse(3, 2);
     mouse(3, 2, "up");
     assert.equal(workspace.focusedEdge, "left");
-    assert.deepEqual(clicks.at(-1), ["left", 3, 2, undefined, true]);
-    mouse(3, 2); mouse(3, 2, "up");
-    assert.deepEqual(clicks.at(-1), ["left", 3, 2, undefined, false]);
+    mouse(3, 3); mouse(3, 3, "up");
+    assert.deepEqual(clicks.slice(-2), [["left", 3, 2, undefined, false], ["left", 3, 3, undefined, false]]);
     mouse(right + 4, 1, 65);
     assert.equal(workspace.focusedEdge, "left", "wheel must not move focus");
     mouse(right + 4, 0);
@@ -120,8 +119,9 @@ for (const fullscreen of [true, false]) {
 
   test(`session rows activate only on an uninterrupted click (${mode})`, t => {
     const { workspace, mouse, clicks, copied, native, resize } = mount(t, fullscreen);
-    workspace.focus("left");
+    workspace.focus("right");
     mouse(4, 2);
+    assert.equal(workspace.focusedEdge, "left");
     assert.deepEqual(clicks, []);
     mouse(4, 3, 32);
     mouse(4, 2, "up");
@@ -130,6 +130,10 @@ for (const fullscreen of [true, false]) {
     assert.deepEqual(clicks, []);
     assert.deepEqual(copied, []);
     assert.deepEqual(native, []);
+    workspace.focus("right");
+    mouse(4, 2); mouse(4, 2, "up");
+    assert.equal(workspace.focusedEdge, "left");
+    assert.deepEqual(clicks, [["left", 4, 2, undefined, false]]);
   });
 
   test(`focus loss cancels pending clicks and drags (${mode})`, t => {

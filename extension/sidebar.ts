@@ -18,7 +18,7 @@ type Pane = {
 type Slot = { pane: Pane; handle?: OverlayHandle; frame: string[] };
 type Gesture = { columns: number; rows: number } & (
   | { kind: "resize"; edge: Edge; offset: number }
-  | { kind: "left"; x: number; y: number; focusOnly: boolean }
+  | { kind: "left"; x: number; y: number }
   | { kind: "main" | "right"; range: PaneSelection; focusOnly: boolean }
 );
 // Fullscreen Pi exposes a layout root; regular Pi exposes its list of children.
@@ -187,7 +187,7 @@ export class WorkspaceLayout {
       } else if (gesture.kind === "left") {
         // Sessions has no text selection. A drag must never open the row underneath.
         this.gesture = undefined;
-        if (type === "release" && x === gesture.x && y === gesture.y) this.pointer("left", x, y, undefined, gesture.focusOnly);
+        if (type === "release" && x === gesture.x && y === gesture.y) this.pointer("left", x, y);
       } else if (type === "drag") gesture.range.drag(event);
       else {
         const click = gesture.range.release(event, this.copyError);
@@ -215,7 +215,7 @@ export class WorkspaceLayout {
       if (edge) this.focus(edge);
       else this.chat();
     }
-    if (edge === "left") this.gesture = { kind: "left", x, y, columns, rows, focusOnly };
+    if (edge === "left") this.gesture = { kind: "left", x, y, columns, rows };
     else {
       const col = edge ? columns - right + 2 : left;
       const width = edge ? right - 2 : columns - left - right;

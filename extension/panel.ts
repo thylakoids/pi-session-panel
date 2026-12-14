@@ -507,7 +507,7 @@ export class SessionsPanel {
     this.revision++;
   }
 
-  async pointer(x: number, y: number, wheel = 0, focusOnly = false): Promise<void> {
+  async pointer(x: number, y: number, wheel = 0): Promise<void> {
     if (this.busy || this.disposed || this.rename || this.confirmation) return;
     if (wheel) {
       if (this.help) this.helpScroll = Math.max(0, this.helpScroll + wheel);
@@ -520,7 +520,7 @@ export class SessionsPanel {
       return;
     }
     if (this.help) return;
-    if (y === 1 && !this.searching && !focusOnly) {
+    if (y === 1 && !this.searching) {
       const tab = this.tabHits.find(hit => x >= hit.start && x < hit.end);
       if (tab) this.selectFilter(tab.filter);
       return;
@@ -533,7 +533,7 @@ export class SessionsPanel {
     this.scroll = "follow";
     this.selected = node;
     this.revision++;
-    if (!focusOnly && !node.row.current && !this.pasting) {
+    if (!node.row.current && !this.pasting) {
       this.gDeadline = 0;
       await this.runPending("open", this.open(node.row, true));
     }

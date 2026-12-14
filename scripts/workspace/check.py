@@ -229,7 +229,7 @@ try:
     wait(lambda s: "Side chat" in s and "Esc stop" in s and "← sessions" in s)
     click(153, 1)
     wait(lambda s: "Side chat" not in s and "Sessions" in s)
-    print("PASS cross-pane click only focuses, current session stays focused")
+    print("PASS current session keeps list focus, right pane focuses before hiding")
     wait(lambda s: "Side working" in s)
     gates["SIDE"].set()
     tm("send-keys", "Right", "/side", "Enter")
