@@ -181,13 +181,13 @@ test("focus clicks cannot hide the right pane, change tabs or open an agent edit
 test("Main shows live elapsed time and RPC state only, with bounded lines and no control sequences", () => {
   const worker = { ...row("研发\n任务\x1b[31m"), task: "secret prompt", startedAt: 0, detail: "read" };
   const ask = { ...row("approval"), question: { id: "q", method: "input" as const, title: "private question" } };
-  const lines = renderAgentStatus(theme, [worker, ask], 60, 32, 788000).join("\n");
+  const lines = renderAgentStatus(theme, [worker, ask], 60, 32, 788000).lines.join("\n");
   assert.match(lines, /Subagents · 1 running · 1 waiting/);
   assert.match(lines, /13:08  研发 任务 +read/);
   assert.match(lines, /\? 00:00  approval +Waiting for you/);
   assert.doesNotMatch(lines, /secret|private|\x1b/);
   for (const width of [1, 12, 24, 48, 90]) {
-    const small = renderAgentStatus(theme, [worker, row("other"), ask], width, 12);
+    const small = renderAgentStatus(theme, [worker, row("other"), ask], width, 12).lines;
     assert.equal(small.length, 3);
     assert.ok(small.every(line => visibleWidth(line) <= width));
     if (width >= 48) {
@@ -225,6 +225,39 @@ test("Main mounts one widget for concurrent workers and removes it on settlement
   agents.updateWidget(ui);
   agents.dispose();
   assert.deepEqual(calls, ["mount", "remove", "mount", "remove"]);
+});
+
+test("Main widget clicks follow the painted launch, including waiting-first and overflow rows", t => {
+  const agents = new Agents();
+  t.after(() => agents.dispose());
+  const opened: (string | undefined)[] = [];
+  agents.connect({ events: { on: () => () => {}, emit() {} } } as any, () => {}, name => opened.push(name));
+  let widget: any;
+  const ui = { setWidget(_: string, build?: Function) {
+    widget?.dispose();
+    widget = build?.({ terminal: { rows: 12 }, requestRender() {} }, theme);
+  } } as any;
+  const waiting = { ...row("approval"), state: "waiting" as const };
+  agents.rows = [row("first"), waiting];
+  agents.updateWidget(ui);
+  const mouse = (type: string, y = 1, button = "left") => widget.handleMouse({ type, button, y });
+  assert.match(widget.render(60)[1], /approval/);
+  mouse("press"); mouse("click");
+  mouse("press", 2); mouse("click", 2);
+  assert.deepEqual(opened, ["approval", undefined]);
+  mouse("press"); mouse("drag"); mouse("click");
+  mouse("press", 1, "right"); mouse("click", 1, "right");
+  mouse("press");
+  agents.rows[1] = { ...waiting, id: "replacement" };
+  agents.updateWidget(ui);
+  mouse("click"); // Same name, new launch, no repaint yet.
+  widget.render(60);
+  mouse("press");
+  agents.rows[1]!.state = "done";
+  agents.updateWidget(ui);
+  assert.match(widget.render(60)[1], /first/);
+  mouse("click");
+  assert.deepEqual(opened, ["approval", undefined]);
 });
 
 test("an in-flight send never blocks another composer", async t => {

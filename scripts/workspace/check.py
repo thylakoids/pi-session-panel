@@ -149,7 +149,7 @@ assert mode in ("fullscreen", "regular")
 def tm(*args):
     return subprocess.check_output(
         ["tmux", "-f", "/dev/null", "-S", str(work / "sock"), *args], text=True
-    ).strip()
+    ).rstrip()
 
 
 def click(x, y):
@@ -207,6 +207,28 @@ try:
 
     s = wait(lambda s: "Subagents · 2 running" in s and len(status_lines(s)) == 3)
     print("Main widget", *status_lines(s), sep="\n")
+    if mode == "fullscreen":
+        def click_status(offset):
+            lines = screen().splitlines()
+            y = next(i for i, line in enumerate(lines, 1) if "╭─ Subagents" in line)
+            click(56, y + offset)
+
+        click_status(1)
+        wait(lambda s: "worker  1/2" in s and "Enter steer" in s)
+        click_status(2)
+        wait(lambda s: "worker-2  2/2" in s and "Enter steer" in s)
+        click_status(0)
+        wait(lambda s: "Enter chat" in s)
+        tm("send-keys", "q", "Left")
+        wait(lambda s: "Agents 2" not in s and "tab filter" in s)
+        tm("send-keys", "q")
+        wait(lambda s: "Sessions" not in s and "Subagents · 2 running" in s)
+        click_status(1)
+        wait(lambda s: "worker  1/2" in s and "Enter steer" in s)
+        tm("send-keys", "Left", "Left")
+        wait(lambda s: "tab filter" in s)
+        tm("send-keys", "Right")
+        print("PASS Main widget opens the clicked task or list with and without sidebars")
     tm("send-keys", "/side SIDE_BLOCK", "Enter")
     wait(lambda s: "stream_" in s and len(requests) == 4)
     side = requests[-1]
@@ -246,6 +268,14 @@ try:
     wait(lambda s: "Ctrl+/ side" in s)
     tm("send-keys", "Right", "main-draft")
     s = wait(lambda s: "main-draft" in s and "right-draft" in s)
+    if mode == "fullscreen":
+        click_status(2)
+        wait(lambda s: "worker-2  2/2" in s and "Enter steer" in s and "main-draft" in s)
+        tm("send-keys", "Tab")
+        wait(lambda s: "right-draft" in s and "Ctrl+/ main" in s)
+        tm("send-keys", "-H", "1f")
+        wait(lambda s: "main-draft" in s and "Ctrl+/ side" in s)
+        print("PASS widget jump from Side keeps both drafts")
     assert tm("list-panes", "-a", "-F", "#{pane_id}").count("%") == 1
     print(s[:900])
     assert not release.is_set()

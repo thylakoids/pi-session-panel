@@ -48,7 +48,7 @@ Side 继承首次提问时的工作目录、模型和推理强度。只使用 Ma
 
 ### Agents
 
-有子代理运行时，Main 输入框上方显示 Subagents，每个活动任务一行，包含耗时、名称、工具或等待状态。需要你回答时显示 `? Waiting for you`，用 `/subagent` 查看并回答。高度不足时优先显示等待中的任务，最多显示六行。任务结束后对应行消失，历史保留在 Agents。
+有子代理运行时，Main 输入框上方显示 Subagents，每个活动任务一行，包含耗时、名称、工具或等待状态。全屏模式下，单击任务行直接进入右栏对应任务的详情，单击标题或底边打开 Agents 列表。需要你回答时显示 `? Waiting for you`，也可用 `/subagent` 查看并回答。高度不足时优先显示等待中的任务，最多显示六行。任务结束后对应行消失，历史保留在 Agents。
 
 配合 [pi-interactive-subagents](https://github.com/thylakoids/pi-interactive-subagents) 的 RPC 版本使用。未安装时仍可使用 Sessions 和 Side。单个工作空间不需要 tmux。
 

@@ -46,8 +46,8 @@ export function agentStatus(row: AgentRow, now: number) {
 }
 
 /** Only active launches belong above Main. Keep user prompts and tool arguments in the detail view. */
-export function renderAgentStatus(theme: Theme, live: AgentRow[], width: number, height: number, now = Date.now()): string[] {
-  if (!live.length || width < 1) return [];
+export function renderAgentStatus(theme: Theme, live: AgentRow[], width: number, height: number, now = Date.now()) {
+  if (!live.length || width < 1) return { lines: [], shown: [] };
   const count = Math.min(6, Math.max(1, Math.floor(height / 4) - 2));
   const blocked = live.filter(waiting);
   const shown = live.length <= count ? live : [...blocked, ...live.filter(r => !waiting(r))].slice(0, count);
@@ -68,7 +68,7 @@ export function renderAgentStatus(theme: Theme, live: AgentRow[], width: number,
   }
   const extra = live.length > count ? "╰─ +" + (live.length - count) + " more " : "╰";
   lines.push(border(truncateToWidth(extra + "─".repeat(Math.max(0, width - extra.length - 1)) + "╯", width, "")));
-  return lines;
+  return { lines, shown };
 }
 
 /** One subscription, no disk polling. Read only the displayed conversation and coalesce stream bursts. */
@@ -82,6 +82,7 @@ export class Agents {
   private offs: (() => void)[] = [];
   private refresh?: ReturnType<typeof setTimeout>;
   private changed = () => {};
+  private show?: (name?: string) => void;
   get busy() { return this.pending > 0 || this.rows.some(active); }
   get pendingOnly() { return this.pending > 0 && !this.live.length; }
 
@@ -91,10 +92,33 @@ export class Agents {
       ui.setWidget("subagent-status", (tui, theme) => {
         const timer = setInterval(() => tui.requestRender(), 120);
         this.removeWidget = () => ui.setWidget("subagent-status", undefined);
+        let shown: AgentRow[] = [];
+        // A border opens the list (null). An absent or cancelled press opens nothing.
+        let pressed: string | null | undefined;
         return {
-          render: width => renderAgentStatus(theme, this.live, width, tui.terminal.rows),
-          invalidate() {},
-          dispose: () => { clearInterval(timer); this.removeWidget = undefined; },
+          render: width => {
+            const frame = renderAgentStatus(theme, this.live, width, tui.terminal.rows);
+            shown = frame.shown;
+            return frame.lines;
+          },
+          handleMouse: event => {
+            // Pi supplies widget-local coordinates and emits click only for a stationary press/release.
+            const id = shown[event.y - 1]?.id ?? null;
+            if (event.type === "press") {
+              pressed = event.button === "left" ? id : undefined;
+              if (pressed !== undefined) return { handled: true };
+            }
+            if (event.type === "drag") pressed = undefined;
+            if (event.type !== "click") return;
+            const target = pressed;
+            pressed = undefined;
+            if (target !== id) return;
+            const row = this.rows.find(r => r.id === id);
+            if (id === null || (row && active(row))) this.show?.(row?.name);
+            return { handled: true };
+          },
+          invalidate() { pressed = undefined; },
+          dispose: () => { clearInterval(timer); pressed = undefined; this.removeWidget = undefined; },
         };
       }, { placement: "aboveEditor" });
     } else if (!this.live.length) this.removeWidget?.();
@@ -103,6 +127,7 @@ export class Agents {
   connect(pi: ExtensionAPI, changed: () => void, show: (name?: string) => void) {
     if (!pi.events) return;
     this.changed = changed;
+    this.show = show;
     const accept = (value: unknown) => {
       const feed = value as AgentFeed;
       if (!feed || feed.version !== 1 || feed === this.feed) return;
@@ -146,5 +171,6 @@ export class Agents {
     this.pending = 0;
     this.feed = undefined;
     this.changed = () => {};
+    this.show = undefined;
   }
 }
