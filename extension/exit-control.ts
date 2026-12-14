@@ -9,7 +9,7 @@ export interface ExitControl {
   endpoint: string;
   token: string;
 }
-export interface PanelView { width?: number; filter: number; start: number }
+export interface PanelView { width?: number; filter: number; start: number; focusList?: boolean }
 export interface Presentation extends PanelView { server: string; pane: string }
 export interface ExitTarget {
   pid: number;
@@ -70,6 +70,7 @@ export async function createExitControl(options: {
         if (request.action === "present") {
           const view = request.view;
           if (!options.present || !view || !Number.isSafeInteger(view.start) || view.start < 0 ||
+              (view.focusList !== undefined && typeof view.focusList !== "boolean") ||
               ![0, 1, 2].includes(view.filter) || (view.width !== undefined && (!Number.isSafeInteger(view.width) || view.width < 1))) {
             throw new Error("Invalid workspace request.");
           }

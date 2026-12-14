@@ -97,7 +97,8 @@ export default function (pi: ExtensionAPI) {
           rowsSource.refresh();
           dock.leftWidth = view.width;
           mounted.restorePosition(view);
-          dock.chat();
+          if (view.focusList) dock.focus("left");
+          else dock.chat();
           dock.redraw();
           return;
         }
@@ -275,9 +276,10 @@ export default function (pi: ExtensionAPI) {
   const resumePanel = (next: ExtensionCommandContext, view: PanelView) => {
     if (next.sessionManager.getSessionFile() !== self.sessionFile) return;
     incoming = view;
-    showPanel(next, false);
+    showPanel(next);
   };
-  function showPanel(context: ExtensionCommandContext, focus = true) {
+  function showPanel(context: ExtensionCommandContext) {
+    const focus = !incoming || incoming.focusList === true;
     if (dock.has("left")) { if (focus) dock.focus("left"); return; }
     // A docked sidebar must not hold Pi's command loop while the editor is active.
     void openPanel(context, focus).catch(error => context.ui.notify(String(error), "error"));
@@ -297,7 +299,7 @@ export default function (pi: ExtensionAPI) {
     const initial = incoming;
     incoming = undefined;
     if (initial) dock.leftWidth = initial.width;
-    const view = () => ({ width: dock.leftWidth, ...mounted!.position() });
+    const view = (focusList: boolean) => ({ width: dock.leftWidth, ...mounted!.position(), focusList });
     await dock.open(context, "left", focus, (tui, theme, close) => {
       const panel = new SessionsPanel({
         rows: () => rowsSource.rows,
@@ -305,15 +307,15 @@ export default function (pi: ExtensionAPI) {
         close,
         focusChat: dock.chat,
         actions: {
-          focus: async row => {
+          focus: async (row, focusList) => {
             if (row.current) return;
             if (!self.pane || !row.pane) throw new Error("Both sessions need tmux.");
             const record = liveTarget(row);
-            await presentWorkspace(self.pane, currentClient(self.pane, runTmux), record, view(), runTmux, scanController.signal);
+            await presentWorkspace(self.pane, currentClient(self.pane, runTmux), record, view(focusList), runTmux, scanController.signal);
           },
-          reopen: row => withResumeLock(registry, row.sessionFile!, async () => {
+          reopen: (row, focusList) => withResumeLock(registry, row.sessionFile!, async () => {
             checkClosed(row);
-            const position = view();
+            const position = view(focusList);
             if (self.pane && ctx) checkPendingLaunch(row.sessionFile!, runTmux);
             if (!canReplace(context)) {
               if (!self.pane) throw new Error("Parallel resume needs a root Pi in tmux.");
@@ -486,7 +488,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerCommand("sessions", {
     description: "Manage every running and closed pi session",
-    handler: async (_args, commandContext) => showPanel(commandContext, !incoming),
+    handler: async (_args, commandContext) => showPanel(commandContext),
   });
 
   pi.on("session_start", (_event, context) => {

@@ -106,7 +106,7 @@ test("drag breakpoint preserves the same selection, pointer targets and focus cu
   const title = narrow.findIndex(line => line.includes("Second"));
   assert.match(narrow[title + 1]!, /project/);
   await instance.pointer(6, title + 1);
-  assert.deepEqual(calls, ["focus", "chat"]);
+  assert.deepEqual(calls, ["focus"]);
   assert.equal(instance.selectedKey(), "two");
   const wide = instance.render(theme, 57, 16);
   assertWidths(wide, 57);
@@ -135,7 +135,23 @@ test("focus clicks select without opening, and the current session stays in the 
   await instance.pointer(frame()[1]!.indexOf("Closed"), 1, 0, true);
   assert.equal(instance.position().filter, 0);
   await instance.pointer(6, other);
-  assert.deepEqual(calls, ["focus", "chat"]);
+  assert.deepEqual(calls, ["focus"]);
+});
+
+test("mouse opens keep Sessions focused while Enter requests Main for every session state", async () => {
+  for (const state of ["idle", "working", "closed"]) {
+    const target = row({ state, name: "Target" });
+    const requested: boolean[] = [];
+    const open = (_row: unknown, focusList: boolean) => { requested.push(focusList); };
+    const { instance, calls } = panel(() => [target], { focus: open, reopen: open });
+    const y = instance.render(theme, 42, 16).findIndex(line => line.includes("Target"));
+    await instance.pointer(6, y);
+    assert.deepEqual(requested, [true], state);
+    assert.deepEqual(calls, [], state);
+    await instance.handleInput("\r");
+    assert.deepEqual(requested, [true, false], state);
+    assert.deepEqual(calls, ["chat"], state);
+  }
 });
 
 test("a reused process key cannot inherit a click from the previous frame", async () => {

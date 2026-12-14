@@ -58,7 +58,7 @@ def screen(pane):
     return tm("capture-pane", "-p", "-t", pane)
 
 
-def spawn(name):
+def session_file(name):
     file = d / (name + ".jsonl")
     file.write_text(
         "".join(
@@ -81,6 +81,11 @@ def spawn(name):
             ]
         )
     )
+    return file
+
+
+def spawn(name):
+    file = session_file(name)
     pane = tm(
         "new-session",
         "-d",
@@ -122,24 +127,26 @@ def order(pane):
     ]
 
 
-def jump(source, dest, *, update=None):
-    p = panes[source]
-    wait(lambda: "← sessions" in screen(p) and dest in order(p))
+def click_row(p, dest):
     y = next(i for i, line in enumerate(screen(p).splitlines(), 1) if dest in line.split("│")[0][:45])
     seq = f"\x1b[<0;9;{y}M\x1b[<0;9;{y}m"
 
-    def click():
-        tm("send-keys", "-t", p, "-H", *[f"{b:02x}" for b in seq.encode()])
+    tm("send-keys", "-t", p, "-H", *[f"{b:02x}" for b in seq.encode()])
 
-    click()
-    wait(lambda: "❯ ○ " + dest in screen(p))
-    assert tm("list-clients", "-F", "#{pane_id}") == p
+
+def jump(source, dest, *, from_main=False, update=None):
+    p = panes[source]
+    hint = "← sessions" if from_main else "tab filter"
+    wait(lambda: hint in screen(p) and dest in order(p))
+    if from_main:
+        click_row(p, dest)
+        wait(lambda: "❯ ○ " + dest in screen(p))
+        assert tm("list-clients", "-F", "#{pane_id}") == p
     if update:
         update()
-    click()
+    click_row(p, dest)
     wait(lambda: tm("list-clients", "-F", "#{pane_id}") == panes[dest])
-    wait(lambda: "← sessions" in screen(panes[dest]))
-    wait(lambda: any("● " + dest in line[:46] for line in screen(panes[dest]).splitlines()))
+    wait(lambda: "❯ ● " + dest in screen(panes[dest]) and "tab filter" in screen(panes[dest]))
     print(source, "->", dest, order(panes[dest]))
 
 
@@ -158,6 +165,7 @@ def refresh_alpha():
 
 
 try:
+    session_file("Archive")
     panes = {name: spawn(name) for name in ["Alpha", "Bravo", "Charlie"]}
     client = subprocess.Popen(
         [*cmd, "-C", "attach-session", "-t", "Alpha"],
@@ -167,13 +175,14 @@ try:
         stdout=subprocess.DEVNULL,
     )
     wait(lambda: tm("list-clients", "-F", "#{pane_id}") == panes["Alpha"])
-    for pane in panes.values():
+    # Bravo starts with no Sessions panel. Charlie has one open with focus in Main.
+    for pane in [panes["Alpha"], panes["Charlie"]]:
         tm("send-keys", "-t", pane, "Left")
         wait(lambda: "tab filter" in screen(pane))
         tm("send-keys", "-t", pane, "Right")
         wait(lambda: "← sessions" in screen(pane))
     expected = ["Charlie", "Bravo", "Alpha"]
-    jump("Alpha", "Bravo")
+    jump("Alpha", "Bravo", from_main=True)
     assert order(panes["Bravo"]) == expected
     jump("Bravo", "Charlie")
     jump("Charlie", "Alpha")
@@ -182,7 +191,35 @@ try:
     expected = ["Alpha", "Charlie", "Bravo"]
     assert order(panes["Charlie"]) == expected, "the first view after switching must refresh before the next poll"
     wait(lambda: all(order(p) == expected for p in panes.values()))
-    print("PASS live mouse order", mode)
+    # Keyboard navigation still goes to Main, including when the target was focused in Sessions.
+    tm("send-keys", "-t", panes["Charlie"], "Home")
+    wait(lambda: "❯ ○ Alpha" in screen(panes["Charlie"]))
+    tm("send-keys", "-t", panes["Charlie"], "Enter")
+    wait(lambda: tm("list-clients", "-F", "#{pane_id}") == panes["Alpha"])
+    wait(lambda: "← sessions" in screen(panes["Alpha"]))
+    print("PASS live mouse order, Sessions focus and keyboard handoff", mode)
+
+    # In-place resume replaces the extension and must restore real keyboard focus.
+    p = panes["Alpha"]
+    tm("send-keys", "-t", p, "Left")
+    wait(lambda: "tab filter" in screen(p) and "· Archive" in screen(p))
+    click_row(p, "Archive")
+    wait(lambda: "Sample Archive" in screen(p) and "❯ ● Archive" in screen(p))
+    tm("send-keys", "-t", p, "Right")
+    wait(lambda: "← sessions" in screen(p))
+    print("PASS in-place Closed resume and Right to Main", mode)
+
+    # A Main draft forces a parallel resume. The new Pi must also focus its list.
+    tm("send-keys", "-t", p, "keep-draft")
+    wait(lambda: "keep-draft" in screen(p) and "· Alpha" in screen(p))
+    click_row(p, "Alpha")
+    wait(lambda: "❯ · Alpha" in screen(p))
+    click_row(p, "Alpha")
+    wait(lambda: tm("list-clients", "-F", "#{pane_id}") != p)
+    target = tm("list-clients", "-F", "#{pane_id}")
+    wait(lambda: "Sample Alpha" in screen(target) and "❯ ● Alpha" in screen(target))
+    assert "keep-draft" in screen(p)
+    print("PASS parallel Closed resume with original Main draft intact", mode)
 finally:
     subprocess.run([*cmd, "kill-server"], env=env, check=False)
     if "client" in globals():

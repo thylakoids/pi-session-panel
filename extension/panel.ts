@@ -13,7 +13,7 @@ export interface PanelActions {
   /** Generate an editable rename draft; never save it automatically. */
   generateName?(row: SessionRow, signal: AbortSignal): Promise<string>;
   /** Jump to the tmux pane. Only meaningful for live rows that live in tmux. */
-  focus(row: SessionRow): void | Promise<void>;
+  focus(row: SessionRow, focusList: boolean): void | Promise<void>;
   /** Interrupt the displayed Main turn or inspect background work. */
   interrupt(row: SessionRow): void | Promise<void>;
   /** Ask the session to exit cleanly. */
@@ -21,7 +21,7 @@ export interface PanelActions {
   /** Delete the JSONL on disk. */
   remove(row: SessionRow): void | Promise<void>;
   /** Resume a closed session in this Pi instance. */
-  reopen(row: SessionRow): void | Promise<void>;
+  reopen(row: SessionRow, focusList: boolean): void | Promise<void>;
   rename(row: SessionRow, next: string): void | Promise<void>;
   /** Rescan the closed section from disk. */
   rescan(): void | Promise<void>;
@@ -225,12 +225,13 @@ export class SessionsPanel {
     this.windowStart = Math.max(0, Math.min(this.windowStart + direction * this.pageSize, nodes.length - this.pageSize));
   }
 
-  private async open(row: SessionRow): Promise<void> {
+  private async open(row: SessionRow, focusList: boolean): Promise<void> {
     const focusVersion = this.focusVersion;
-    if (await this.attempt(() => (row.state === "closed" ? this.options.actions.reopen(row) : this.options.actions.focus(row)))) {
+    const actions = this.options.actions;
+    if (await this.attempt(() => row.state === "closed" ? actions.reopen(row, focusList) : actions.focus(row, focusList))) {
       this.searching = false;
       if (!this.query) this.browse = undefined;
-      if (!this.disposed && this.focused && this.focusVersion === focusVersion) this.options.focusChat?.();
+      if (!focusList && !this.disposed && this.focused && this.focusVersion === focusVersion) this.options.focusChat?.();
     }
   }
 
@@ -267,7 +268,7 @@ export class SessionsPanel {
       this.clampSelection();
     };
     const row = this.selected?.row;
-    const open = () => row && this.open(row);
+    const open = () => row && this.open(row, false);
     const page = command(["pageUp", "pageDown"], "page", data => this.page(matchesKey(data, "pageUp") ? -1 : 1), false);
     const edit = (data: string) => this.editInput(data);
     const caret = command(["left", "right"], "caret", edit, !!this.rename);
@@ -476,12 +477,14 @@ export class SessionsPanel {
         if (this.scroll === "reveal") return;
       }
       const pending = command.run(data);
-      if (pending) {
-        this.busy = command.action;
-        try { await pending; }
-        finally { this.busy = null; this.refreshRows(); this.revision++; }
-      }
+      if (pending) await this.runPending(command.action, pending);
     } else if (this.rename || this.searching) this.editInput(data);
+  }
+
+  private async runPending(action: string, pending: Promise<void>) {
+    this.busy = action;
+    try { await pending; }
+    finally { this.busy = null; this.refreshRows(); this.revision++; }
   }
 
   position() { return { filter: this.filter, start: this.windowStart }; }
@@ -530,8 +533,10 @@ export class SessionsPanel {
     this.scroll = "follow";
     this.selected = node;
     this.revision++;
-    // A current-row click should leave keyboard navigation in Sessions.
-    if (!focusOnly && !node.row.current) await this.handleInput("\r");
+    if (!focusOnly && !node.row.current && !this.pasting) {
+      this.gDeadline = 0;
+      await this.runPending("open", this.open(node.row, true));
+    }
   }
 
   isEditingText(): boolean { return this.searching || this.rename !== null || this.help || this.confirmation !== null; }
