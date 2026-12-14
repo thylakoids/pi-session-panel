@@ -93,6 +93,8 @@ export default function (pi: ExtensionAPI) {
         if (ctx?.mode !== "tui" || !self.pane || view.pane !== self.pane || !view.server ||
             view.server !== process.env.TMUX?.split(",").at(-2)) throw new Error("Not on this tmux server.");
         if (mounted) {
+          // A detached workspace can be one poll behind the session we just clicked.
+          rowsSource.refresh();
           dock.leftWidth = view.width;
           mounted.restorePosition(view);
           dock.chat();
