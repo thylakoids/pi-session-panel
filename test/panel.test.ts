@@ -30,7 +30,7 @@ function row(over: Record<string, unknown> = {}): SessionRow {
     state: "idle" as const,
     name: "session one",
     cwd: "/tmp/one",
-    updatedAt: Date.now(),
+    updatedAt: 1_700_000_000_000,
     ...over,
   };
 }
@@ -240,7 +240,37 @@ test("Tab cycles All, Live, Closed and Shift+Tab goes back without changing sect
   assert.deepEqual(visible(), ["busy", "here"]);
 });
 
-test("background refresh preserves group order, selection and an active rename draft", async () => {
+test("Idle shows newest activity first at startup and after refresh, without pinning the current row", () => {
+  const now = 1_700_000_000_000;
+  const rows = [660, 661, 1200, 3, 0].map(minutes => row({
+    key: "live:" + minutes, current: minutes === 3, updatedAt: now - minutes * 60_000,
+  }));
+  const { instance } = panel(() => rows);
+  const order = () => {
+    instance.render(theme, 36, 20);
+    return instance.nodes().flatMap(node => node.row ? [node.id] : []);
+  };
+  assert.deepEqual(order(), ["live:0", "live:3", "live:660", "live:661", "live:1200"]);
+  assert.equal(instance.selectedKey(), "live:3");
+  rows[2]!.updatedAt = now + 1;
+  assert.deepEqual(order(), ["live:1200", "live:0", "live:3", "live:660", "live:661"]);
+  assert.equal(instance.selectedKey(), "live:3");
+});
+
+test("a newly settled session leads Idle and preserves selection and rename text", async () => {
+  const rows = [row({ key: "a", state: "working", updatedAt: 1 }), row({ key: "b", current: true, name: "other", updatedAt: 2 })];
+  const { instance } = panel(() => rows);
+  instance.render(theme, 80, 12);
+  await instance.handleInput("r");
+  await instance.handleInput("X");
+  rows[0] = row({ key: "a", state: "idle", updatedAt: 3 });
+  const lines = instance.render(theme, 80, 12);
+  assert.deepEqual(instance.nodes().flatMap(node => node.row ? [node.id] : []), ["a", "b"]);
+  assert.equal(instance.selectedKey(), "b");
+  assert.match(lines.join("\n"), /otherX/);
+});
+
+test("equal Idle timestamps preserve group order, selection and an active rename draft", async () => {
   let rows = [row({ key: "live:1", name: "first" }), row({ key: "live:2", name: "second" })];
   const { instance } = panel(() => rows);
   instance.render(theme, 80, 12);

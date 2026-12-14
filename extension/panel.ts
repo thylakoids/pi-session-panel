@@ -556,10 +556,21 @@ export class SessionsPanel {
     const rows = this.options.rows();
     this.sourceVersion = version;
     if (sameRows(rows, this.sourceRows)) return;
-    const ranks = new Map(this.orderedRows.map((row, rank) => [row.key, { state: row.state, rank }]));
+    const ranks = new Map<string, number>();
+    for (const row of this.orderedRows) {
+      if (row.state === "closed") break;
+      ranks.set(row.state + row.key, ranks.size);
+    }
     this.sourceRows = rows.map(row => ({ ...row, exitControl: row.exitControl && { ...row.exitControl } }));
-    const rank = (row: SessionRow) => ranks.get(row.key)?.state === row.state ? ranks.get(row.key)!.rank : Infinity;
-    this.orderedRows = [...this.sourceRows].sort((a, b) => SECTIONS.indexOf(a.state) - SECTIONS.indexOf(b.state) || (a.state === "closed" ? 0 : rank(a) - rank(b)));
+    // Use the timestamp behind the Idle age label. Prior positions only break
+    // ties in Idle and keep Working stable. Closed already has an ordered index.
+    const rank = (row: SessionRow) => ranks.get(row.state + row.key) ?? ranks.size;
+    this.orderedRows = [...this.sourceRows].sort((a, b) => {
+      if (a.state !== b.state) return SECTIONS.indexOf(a.state) - SECTIONS.indexOf(b.state);
+      if (a.state === "closed") return 0;
+      if (a.state === "idle" && a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+      return rank(a) - rank(b);
+    });
     if (this.rename) {
       const editing = this.rename.row;
       const target = this.sourceRows.find(row => {
